@@ -38,6 +38,7 @@ Scans организован в Recon и Vulnerability Analysis. Круглый 
 - **waybackurls** — исторические URL из Wayback Machine.
 - **Katana** — обход ссылок, форм и endpoints, в перспективе с рендерингом JavaScript.
 - Сейчас доступны urls.passive (Wayback/CDX и Common Crawl), http.crawl (ограниченный HTML-обход) и paths.discover (словарь путей). Внешние gau/waybackurls/Katana и JS-рендеринг запланированы.
+- **Normalize URLs** автоматически исключает статику по расширению пути, включая CSS, JS и карты исходников. В Assets попадают URL без фрагментов и известных параметров-трекеров, с отсортированными оставшимися параметрами. URL из пассивных источников и ссылки HTML-обхода дедуплицируются после нормализации.
 
 ## HTTP Probing
 

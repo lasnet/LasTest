@@ -82,7 +82,13 @@ async fn local_dns_records_and_wildcard_wordlist() {
 async fn passive_archive_sources_deduplicate_and_preserve_origin() {
     let env = TestEnv::new();
     let server = spawn_http_server(|request| {
-        let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+        let path = request
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("");
         if path.starts_with("/collinfo") {
             let host = request
                 .lines()
@@ -90,21 +96,27 @@ async fn passive_archive_sources_deduplicate_and_preserve_origin() {
                 .and_then(|line| line.split_once(':'))
                 .map(|(_, value)| value.trim().to_string())
                 .unwrap_or_else(|| "127.0.0.1".to_string());
-            return HttpResponse::new(
-                200,
-                format!("[{{\"cdx-api\":\"http://{host}/cc-index\"}}]"),
-            );
+            return HttpResponse::new(200, format!("[{{\"cdx-api\":\"http://{host}/cc-index\"}}]"));
         }
         if path.starts_with("/cc-index") {
             return HttpResponse::new(
                 200,
-                "{\"url\":\"https://allowed.test/from-cc\"}\n{\"url\":\"https://allowed.test/from-cc\"}\n",
+                concat!(
+                    "{\"url\":\"https://allowed.test/public.JS?v=3\"}\n",
+                    "{\"url\":\"https://allowed.test/from-cc?utm_medium=email#top\"}\n",
+                    "{\"url\":\"https://allowed.test/from-cc\"}\n",
+                ),
             );
         }
         if path.starts_with("/cdx") {
             return HttpResponse::new(
                 200,
-                "[[\"original\"],[\"https://allowed.test/a\"],[\"https://allowed.test/a\"],[\"https://outside.test/b\"]]",
+                concat!(
+                    "[[\"original\"],[\"https://allowed.test/style.CSS?v=2#css\"],",
+                    "[\"https://allowed.test/a?b=2&utm_source=mail&a=1#top\"],",
+                    "[\"https://allowed.test/a?a=1&b=2\"],",
+                    "[\"https://outside.test/b\"]]",
+                ),
             );
         }
         HttpResponse::new(404, "")
@@ -128,7 +140,7 @@ async fn passive_archive_sources_deduplicate_and_preserve_origin() {
         .collect();
     assert_eq!(urls.len(), 2);
     assert!(urls.iter().any(|item| item.source == "wayback"
-        && item.asset == "https://allowed.test/a"
+        && item.asset == "https://allowed.test/a?a=1&b=2"
         && item.scope_status == "allowed"));
     assert!(urls
         .iter()
@@ -136,7 +148,7 @@ async fn passive_archive_sources_deduplicate_and_preserve_origin() {
 
     let job = make_job(
         "urls.passive",
-        json!({"domains": ["allowed.test"], "sources": ["commoncrawl"], "limit": 20}),
+        json!({"domains": ["allowed.test"], "sources": ["commoncrawl"], "limit": 1}),
     );
     let outcome = passive::run_urls_passive(&job, &ctx).await.unwrap();
     let cc: Vec<_> = outcome
@@ -152,14 +164,30 @@ async fn passive_archive_sources_deduplicate_and_preserve_origin() {
 async fn crawler_handles_relative_links_and_blocks_outside_host() {
     let env = TestEnv::new();
     let server = spawn_http_server(|request| {
-        let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
-        if path == "/a" {
+        let path = request
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("");
+        if path == "/a?a=1&b=2" {
             return HttpResponse::new(200, "<html><title>A</title><body>done</body></html>")
                 .header("Content-Type", "text/html");
         }
+        if path == "/redirect" {
+            return HttpResponse::new(302, "").header("Location", "/assets/app.js?v=2");
+        }
         HttpResponse::new(
             200,
-            "<html><title>Root</title><a href=\"/a\">a</a><a href=\"/a#dup\">dup</a><a href=\"http://outside.test/x\">out</a></html>",
+            concat!(
+                "<html><title>Root</title>",
+                "<a href=\"/a?b=2&utm_campaign=x&a=1#anchor\">a</a>",
+                "<a href=\"/a?a=1&b=2#dup\">dup</a>",
+                "<link href=\"/styles/main.CSS?v=3\" rel=\"stylesheet\">",
+                "<a href=\"/redirect\">redirect</a>",
+                "<a href=\"http://outside.test/x\">out</a></html>",
+            ),
         )
         .header("Content-Type", "text/html")
     })
@@ -172,7 +200,13 @@ async fn crawler_handles_relative_links_and_blocks_outside_host() {
         json!({"seeds": [format!("http://localhost:{}/", server.addr.port())], "max_pages": 10, "max_depth": 2}),
     );
     let outcome = http_tasks::run_crawl(&job, &ctx).await.unwrap();
-    assert!(outcome.counters.processed >= 2);
+    assert_eq!(outcome.counters.processed, 2);
+    assert_eq!(outcome.counters.errors, 0);
+    assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert!(outcome
+        .observations
+        .iter()
+        .all(|item| { !item.asset.contains(".CSS") && !item.asset.contains(".js") }));
     assert!(outcome.observations.iter().any(|item| item.kind == "url"
         && item.scope_status == "denied"
         && item.asset.contains("outside.test")));
@@ -180,7 +214,7 @@ async fn crawler_handles_relative_links_and_blocks_outside_host() {
         outcome
             .observations
             .iter()
-            .filter(|item| item.kind == "url" && item.asset.ends_with("/a"))
+            .filter(|item| item.kind == "url" && item.asset.ends_with("/a?a=1&b=2"))
             .count(),
         1
     );
@@ -196,12 +230,13 @@ async fn path_discovery_suppresses_soft_404() {
         "paths.discover",
         json!({
             "base_urls": [format!("http://localhost:{}/", server.addr.port())],
-            "words": ["admin", "login", "api"]
+            "words": ["admin", "login", "api", "style.CSS?v=2"]
         }),
     );
     let outcome = http_tasks::run_paths(&job, &ctx).await.unwrap();
     assert_eq!(outcome.counters.processed, 0);
     assert_eq!(outcome.result["soft_404"].as_array().unwrap().len(), 3);
+    assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
 #[tokio::test]

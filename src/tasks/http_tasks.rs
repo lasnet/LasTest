@@ -1,7 +1,8 @@
 use crate::domain::Job;
-use crate::scope::{canonical_url_key, normalize_domain, parse_target_url};
+use crate::scope::{normalize_domain, parse_target_url};
 use crate::tasks::{
-    dedup_strings, ensure_target_limit, params_strings, parse_params, TaskContext, TaskOutcome,
+    dedup_strings, ensure_target_limit, params_strings, parse_params, web_urls, TaskContext,
+    TaskOutcome,
 };
 use anyhow::Result;
 use serde::Deserialize;
@@ -244,14 +245,14 @@ pub async fn run_crawl(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
     ensure_target_limit(seeds.len(), &ctx.config)?;
     let prober = ctx.prober()?;
     let policy = ctx.config.network_policy();
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for seed in seeds {
-        if let Ok(url) = parse_target_url(&seed) {
-            let key = canonical_url_key(url.as_str())?;
-            if seen.insert(key) {
-                queue.push_back((url.to_string(), 0));
-            }
+    let mut queue = VecDeque::new();
+    let mut seen = HashSet::new();
+    for url in seeds
+        .iter()
+        .filter_map(|seed| web_urls::normalize_str(seed))
+    {
+        if seen.insert(url.clone()) {
+            queue.push_back((url, 0));
         }
     }
     let mut outcome = TaskOutcome::new();
@@ -262,31 +263,35 @@ pub async fn run_crawl(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
             break;
         }
         ctx.ensure_active()?;
-        let parsed = match parse_target_url(&url) {
-            Ok(value) => value,
-            Err(err) => {
-                outcome.error(format!("{url}: {err}"));
-                continue;
-            }
-        };
-        if !ctx.authorize_url_now(&parsed) {
+        if !ctx.authorize_url_now(&url) {
             outcome.skipped();
             continue;
         }
         match prober
-            .get_with_authorizer(parsed.as_str(), &policy, |candidate| {
-                ctx.authorize_url_now(candidate)
-            })
+            .get_matching(
+                url.as_str(),
+                &policy,
+                |candidate| ctx.authorize_url_now(candidate),
+                |candidate| !web_urls::is_static(candidate),
+            )
             .await
         {
-            Ok(fetch) => {
+            Ok(Some(fetch)) => {
+                let Ok(response_url) = parse_target_url(&fetch.final_url) else {
+                    outcome.skipped();
+                    continue;
+                };
+                let Some(final_url) = web_urls::normalize(response_url.clone()) else {
+                    outcome.skipped();
+                    continue;
+                };
                 outcome.observe(
                     "http.crawl",
                     "http",
                     "url",
-                    &fetch.final_url,
+                    final_url.as_str(),
                     json!({
-                        "url": fetch.final_url,
+                        "url": final_url.as_str(),
                         "depth": depth,
                         "status_code": fetch.status,
                         "title": extract_title(&fetch.body),
@@ -298,15 +303,14 @@ pub async fn run_crawl(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
                 outcome.processed();
                 if depth < max_depth && fetch.content_type().contains("text/html") {
                     for link in extract_links(&fetch.body) {
-                        let Ok(next) = parsed.join(&link) else {
+                        let Ok(next) = response_url.join(&link) else {
                             errors_for_links += 1;
                             continue;
                         };
-                        if !matches!(next.scheme(), "http" | "https") {
+                        let Some(next) = web_urls::normalize(next) else {
                             continue;
-                        }
-                        let key = canonical_url_key(next.as_str())?;
-                        if !seen.insert(key) {
+                        };
+                        if !seen.insert(next.clone()) {
                             continue;
                         }
                         let allowed = ctx.authorize_url_now(&next);
@@ -315,17 +319,18 @@ pub async fn run_crawl(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
                             "url",
                             "url",
                             next.as_str(),
-                            json!({"source": "html", "from": parsed.as_str(), "depth": depth + 1}),
+                            json!({"source": "html", "from": final_url.as_str(), "depth": depth + 1}),
                             if allowed { "allowed" } else { "denied" },
                         );
                         if allowed
                             && outcome.counters.processed + (queue.len() as u64) < max_pages as u64
                         {
-                            queue.push_back((next.to_string(), depth + 1));
+                            queue.push_back((next, depth + 1));
                         }
                     }
                 }
             }
+            Ok(None) => outcome.skipped(),
             Err(err) => {
                 outcome.error(format!("{url}: {err}"));
                 outcome.skipped();
@@ -383,6 +388,7 @@ pub async fn run_paths(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
     let mut outcome = TaskOutcome::new();
     outcome.target(bases.len() * words.len());
     let mut soft404 = Vec::new();
+    let mut seen = HashSet::new();
     for base in bases {
         ctx.ensure_active()?;
         let base_url = match parse_target_url(&base) {
@@ -393,6 +399,9 @@ pub async fn run_paths(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
                 continue;
             }
         };
+        if web_urls::is_static(&base_url) {
+            continue;
+        }
         let base_dir = format!("{}/", base_url.as_str().trim_end_matches('/'));
         let probe_path = format!(
             "__lastest_missing_{}",
@@ -400,12 +409,15 @@ pub async fn run_paths(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
         );
         let probe_url = format!("{base_dir}{probe_path}");
         let baseline = match prober
-            .get_with_authorizer(&probe_url, &policy, |candidate| {
-                ctx.authorize_url_now(candidate)
-            })
+            .get_matching(
+                &probe_url,
+                &policy,
+                |candidate| ctx.authorize_url_now(candidate),
+                |candidate| !web_urls::is_static(candidate),
+            )
             .await
         {
-            Ok(fetch) => Some((fetch.status, fetch.body.len())),
+            Ok(fetch) => fetch.map(|fetch| (fetch.status, fetch.body.len())),
             Err(err) => {
                 outcome.error(format!("soft-404 baseline {base_dir}: {err}"));
                 None
@@ -414,24 +426,24 @@ pub async fn run_paths(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
         for word in &words {
             ctx.ensure_active()?;
             let candidate = format!("{base_dir}{}", word.trim_start_matches('/'));
-            let url = match parse_target_url(&candidate) {
-                Ok(url) => url,
-                Err(_) => {
-                    outcome.skipped();
-                    continue;
-                }
+            let Some(url) = web_urls::normalize_str(&candidate) else {
+                outcome.skipped();
+                continue;
             };
-            if !ctx.authorize_url_now(&url) {
+            if !seen.insert(url.clone()) || !ctx.authorize_url_now(&url) {
                 outcome.skipped();
                 continue;
             }
             match prober
-                .get_with_authorizer(url.as_str(), &policy, |candidate| {
-                    ctx.authorize_url_now(candidate)
-                })
+                .get_matching(
+                    url.as_str(),
+                    &policy,
+                    |candidate| ctx.authorize_url_now(candidate),
+                    |candidate| !web_urls::is_static(candidate),
+                )
                 .await
             {
-                Ok(fetch) => {
+                Ok(Some(fetch)) => {
                     let soft = baseline.is_some_and(|(status, len)| {
                         status == fetch.status
                             && (len as i64 - fetch.body.len() as i64).unsigned_abs()
@@ -443,13 +455,17 @@ pub async fn run_paths(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
                         continue;
                     }
                     if matches!(fetch.status, 200 | 201 | 204 | 301 | 302 | 307 | 401 | 403) {
+                        let Some(final_url) = web_urls::normalize_str(&fetch.final_url) else {
+                            outcome.skipped();
+                            continue;
+                        };
                         outcome.observe(
                             "paths.discover",
                             "http",
                             "url",
-                            &fetch.final_url,
+                            final_url.as_str(),
                             json!({
-                                "url": fetch.final_url,
+                                "url": final_url.as_str(),
                                 "word": word,
                                 "status_code": fetch.status,
                                 "title": extract_title(&fetch.body),
@@ -462,7 +478,7 @@ pub async fn run_paths(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
                             "paths.discover",
                             "url",
                             "url",
-                            &fetch.final_url,
+                            final_url.as_str(),
                             json!({"word": word}),
                             "allowed",
                         );
@@ -471,7 +487,7 @@ pub async fn run_paths(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
                         outcome.skipped();
                     }
                 }
-                Err(_) => outcome.skipped(),
+                Ok(None) | Err(_) => outcome.skipped(),
             }
         }
     }

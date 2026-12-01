@@ -1,7 +1,7 @@
 use crate::domain::Job;
-use crate::scope::{canonical_url_key, normalize_domain};
+use crate::scope::normalize_domain;
 use crate::tasks::{
-    dedup_strings, discovery, ensure_target_limit, provider, TaskContext, TaskOutcome,
+    dedup_strings, discovery, ensure_target_limit, provider, web_urls, TaskContext, TaskOutcome,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -336,7 +336,7 @@ pub async fn run_urls_passive(job: &Job, ctx: &TaskContext) -> Result<TaskOutcom
     let client = provider::client(&ctx.config)?;
     let mut outcome = TaskOutcome::new();
     outcome.target(domains.len());
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut source_status = Vec::new();
     for raw_domain in domains {
         ctx.ensure_active()?;
@@ -357,19 +357,17 @@ pub async fn run_urls_passive(job: &Job, ctx: &TaskContext) -> Result<TaskOutcom
                 Ok(urls) => {
                     let mut added = 0usize;
                     for url in urls {
-                        let canonical = canonical_url_key(&url).unwrap_or_else(|_| url.to_string());
-                        if !seen.insert(canonical) {
+                        if !seen.insert(url.clone()) {
                             continue;
                         }
-                        let allowed = Url::parse(&url)
-                            .ok()
-                            .and_then(|parsed| parsed.host_str().map(str::to_string))
-                            .is_some_and(|host| ctx.scope.allows_host(&host));
+                        let allowed = url
+                            .host_str()
+                            .is_some_and(|host| ctx.scope.allows_host(host));
                         outcome.observe(
                             source,
                             "url",
                             "url",
-                            &url,
+                            url.as_str(),
                             json!({"source": source, "domain": domain}),
                             if allowed { "allowed" } else { "denied" },
                         );
@@ -405,7 +403,7 @@ async fn collect_wayback(
     ctx: &TaskContext,
     domain: &str,
     limit: usize,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Url>> {
     let mut url = Url::parse(&ctx.config.wayback_url)?;
     url.query_pairs_mut()
         .append_pair("url", &format!("{domain}/*"))
@@ -434,15 +432,15 @@ async fn collect_wayback(
     let Some(rows) = value.as_array() else {
         return Ok(Vec::new());
     };
-    let mut urls = Vec::new();
-    for row in rows.iter().skip(1) {
-        if let Some(cells) = row.as_array() {
-            if let Some(original) = cells.first().and_then(Value::as_str) {
-                urls.push(original.to_string());
-            }
-        }
-    }
-    Ok(urls)
+    let mut seen = HashSet::new();
+    Ok(rows
+        .iter()
+        .skip(1)
+        .filter_map(|row| row.get(0).and_then(Value::as_str))
+        .filter_map(web_urls::normalize_str)
+        .filter(|url| seen.insert(url.clone()))
+        .take(limit)
+        .collect())
 }
 
 async fn collect_commoncrawl(
@@ -450,7 +448,7 @@ async fn collect_commoncrawl(
     ctx: &TaskContext,
     domain: &str,
     limit: usize,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Url>> {
     let (status, value, _) = provider::get_json(
         client,
         &ctx.config.commoncrawl_url,
@@ -496,20 +494,14 @@ async fn collect_commoncrawl(
     if status != 200 {
         anyhow::bail!("Common Crawl returned HTTP {status}");
     }
-    let mut urls = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(value) = serde_json::from_str::<Value>(line) {
-            if let Some(url) = value.get("url").and_then(Value::as_str) {
-                urls.push(url.to_string());
-            }
-        }
-        if urls.len() >= limit {
-            break;
-        }
-    }
-    Ok(urls)
+    let mut seen = HashSet::new();
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            let value = serde_json::from_str::<Value>(line).ok()?;
+            web_urls::normalize_str(value["url"].as_str()?)
+        })
+        .filter(|url| seen.insert(url.clone()))
+        .take(limit)
+        .collect())
 }

@@ -81,12 +81,31 @@ impl HttpProber {
     where
         F: Fn(&Url) -> bool,
     {
+        self.get_matching(url, policy, authorize, |_| true)
+            .await?
+            .context("URL did not match the request filter")
+    }
+
+    pub(crate) async fn get_matching<F, M>(
+        &self,
+        url: &str,
+        policy: &NetworkPolicy,
+        authorize: F,
+        matches_url: M,
+    ) -> Result<Option<FetchResult>>
+    where
+        F: Fn(&Url) -> bool,
+        M: Fn(&Url) -> bool,
+    {
         let mut current = parse_target_url(url)?;
         let mut redirects = Vec::new();
         let mut cert_not_after = None;
         for hop in 0..=self.config.max_redirects {
             if !authorize(&current) {
                 anyhow::bail!("URL {} is not allowed by scope", current);
+            }
+            if !matches_url(&current) {
+                return Ok(None);
             }
             let (response, remote_ip) = self.request_pinned(&current, policy).await?;
             let status = response.status().as_u16();
@@ -117,7 +136,7 @@ impl HttpProber {
                 continue;
             }
             let (headers, body, truncated) = read_response(response, &self.config).await?;
-            return Ok(FetchResult {
+            return Ok(Some(FetchResult {
                 status,
                 final_url,
                 remote_ip,
@@ -126,7 +145,7 @@ impl HttpProber {
                 truncated,
                 redirects,
                 tls_cert_not_after: cert_not_after,
-            });
+            }));
         }
         anyhow::bail!("redirect limit exceeded")
     }

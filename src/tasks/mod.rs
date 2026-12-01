@@ -17,6 +17,7 @@ pub mod registry;
 pub mod subfinder;
 pub mod tech_catalog;
 pub mod web_checks;
+mod web_urls;
 mod whatweb;
 pub mod wordlist;
 mod wordlist_dns;

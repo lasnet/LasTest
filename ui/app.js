@@ -1943,7 +1943,7 @@
       planned: "hakrevdns, theHarvester and WhatWeb. ASN and cloud-storage discovery are planned." },
     { id: "crawling", title: "Web Crawling", family: "recon", mode: "Active Recon", tone: "orange",
       tasks: ["urls.passive", "http.crawl", "paths.discover"],
-      description: "Collect URLs from public archives, crawl HTML links, or discover paths using the current bounded Rust modules. Archive collection is passive; crawling and path discovery send requests to approved targets.",
+      description: "Collect historical URLs from public archives and discover pages on approved hosts. Normalize URLs excludes static files, removes tracking parameters and fragments, and merges duplicates.",
       planned: "gau, waybackurls and Katana, including a future JavaScript-rendering option." },
     { id: "http", title: "HTTP Probing", family: "recon", mode: "Active Recon", tone: "blue",
       tasks: ["http.probe"],
