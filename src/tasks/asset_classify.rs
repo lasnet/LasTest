@@ -26,20 +26,9 @@ fn candidate_host(candidate: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn mx_values(enrichment: Option<&Value>) -> Vec<String> {
+fn dns_values(enrichment: Option<&Value>, kind: &str) -> Vec<String> {
     enrichment
-        .and_then(|value| value.pointer("/data/dns/records/mx"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect()
-}
-
-fn ns_values(enrichment: Option<&Value>) -> Vec<String> {
-    enrichment
-        .and_then(|value| value.pointer("/data/dns/records/ns"))
+        .and_then(|value| value["data"]["dns"]["records"].get(kind))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -53,7 +42,8 @@ fn surface_hints(
     technologies: &[Value],
     mx: &[String],
     ns: &[String],
-    asn_organization: Option<&str>,
+    cname: &[String],
+    network: Option<&Value>,
 ) -> Vec<Value> {
     let mut hints = Vec::new();
     let tech_names: BTreeSet<String> = technologies
@@ -67,6 +57,11 @@ fn surface_hints(
             "kind": "website-builder",
             "basis": "http technology signature"
         }));
+    }
+    if tech_catalog::host_matches_suffix(host, "tilda.ws") {
+        hints.push(
+            json!({"name":"tilda","kind":"website-builder","basis":format!("Hostname {host}")}),
+        );
     }
     if tech_names.contains("cloudflare") {
         hints.push(json!({
@@ -84,6 +79,53 @@ fn surface_hints(
             "kind": "dns",
             "basis": "NS record; DNS delegation does not prove HTTP is served by Cloudflare"
         }));
+    }
+    for record in ns
+        .iter()
+        .filter(|name| tech_catalog::host_matches_suffix(name, "tildadns.com"))
+    {
+        hints.push(json!({"name":"tilda-dns","kind":"dns","basis":format!("NS {record}")}));
+    }
+    for (suffix, name, kind) in [
+        ("tilda.ws", "tilda", "website-builder"),
+        ("amazonaws.com", "aws", "cloud"),
+        ("cloudfront.net", "aws", "cdn"),
+        ("azurewebsites.net", "azure", "cloud"),
+        ("cloudapp.azure.com", "azure", "cloud"),
+        ("trafficmanager.net", "azure", "dns"),
+        ("appspot.com", "google-cloud", "cloud"),
+        ("run.app", "google-cloud", "cloud"),
+        ("workers.dev", "cloudflare", "cloud"),
+        ("pages.dev", "cloudflare", "cloud"),
+    ] {
+        for record in cname
+            .iter()
+            .filter(|value| tech_catalog::host_matches_suffix(value, suffix))
+        {
+            hints.push(json!({"name":name,"kind":kind,"basis":format!("CNAME {record}")}));
+        }
+    }
+    for attribution in network
+        .and_then(|value| value["attributions"].as_array())
+        .into_iter()
+        .flatten()
+    {
+        let (Some(name), Some(ip), Some(source)) = (
+            attribution["provider"].as_str(),
+            attribution["ip"].as_str(),
+            attribution["source"].as_str(),
+        ) else {
+            continue;
+        };
+        let kind = attribution["kind"].as_str().unwrap_or("network");
+        let basis = if let Some(prefix) = attribution["network"].as_str() {
+            format!("{ip} matches {prefix} ({source})")
+        } else if let Some(asn) = attribution["asn"].as_u64() {
+            format!("{ip} · AS{asn} ({source})")
+        } else {
+            format!("{ip} ({source})")
+        };
+        hints.push(json!({"name":name,"kind":kind,"basis":basis}));
     }
     let mail_hosts: Vec<_> = mx
         .iter()
@@ -114,7 +156,7 @@ fn surface_hints(
             hints.push(json!({"name": name, "kind": "mail", "basis": basis}));
         }
     }
-    if let Some(organization) = asn_organization {
+    if let Some(organization) = network.and_then(|value| value["organization"].as_str()) {
         let lower = organization.to_ascii_lowercase();
         for marker in [
             "hosting",
@@ -144,7 +186,6 @@ fn surface_hints(
             "basis": "no surface-provider signal in stored data"
         }));
     }
-    let _ = host;
     hints
 }
 
@@ -522,12 +563,11 @@ pub async fn run(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
                     .filter_map(|observation| observation.get("data").cloned())
                     .collect()
             });
-        let mx = mx_values(enrichment);
-        let ns = ns_values(enrichment);
-        let asn_organization = enrichment
-            .and_then(|value| value.pointer("/data/network/organization"))
-            .and_then(Value::as_str);
-        let hints = surface_hints(&host, &technologies, &mx, &ns, asn_organization);
+        let mx = dns_values(enrichment, "mx");
+        let ns = dns_values(enrichment, "ns");
+        let cname = dns_values(enrichment, "cname");
+        let network = enrichment.and_then(|value| value.pointer("/data/network"));
+        let hints = surface_hints(&host, &technologies, &mx, &ns, &cname, network);
         let categories = categories_for(&host, &technologies, &http, candidate, &hints, &mx);
         let groups = tech_catalog::groups_for(&technologies);
         let (confidence, interest, mut reasons) =
@@ -550,6 +590,7 @@ pub async fn run(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
                 "http_services": http.len(),
                 "mx_records": mx,
                 "ns_records": ns,
+                "cname_records": cname,
                 "observation_ids": observations
                     .iter()
                     .filter_map(|observation| observation.get("id").and_then(Value::as_str))

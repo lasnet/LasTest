@@ -5,6 +5,7 @@ use crate::domain::{Job, NewCandidate, NewEnrichment};
 use crate::scope::normalize_domain;
 use crate::tasks::discovery;
 use crate::tasks::http_tasks::{cookie_names, extract_title};
+use crate::tasks::network_attribution::PrefixCatalog;
 use crate::tasks::{parse_params, TaskContext, TaskOutcome};
 use anyhow::Result;
 use serde::Deserialize;
@@ -205,6 +206,13 @@ pub async fn run(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
     };
     let policy = ctx.config.network_policy();
     let mut outcome = TaskOutcome::new();
+    let prefix_catalog = match PrefixCatalog::load(&ctx.config.data_dir).await {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            outcome.error(format!("Could not load ip-networks.json: {error}"));
+            PrefixCatalog::default()
+        }
+    };
     outcome.target(candidates.len() + ip_assets.len());
     if omitted > 0 {
         outcome.counters.skipped += omitted as u64;
@@ -503,6 +511,12 @@ pub async fn run(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
             observations.extend(ctx.observations_for_host(ip)?);
         }
         let passive = provider_passive(&observations);
+        let attributions =
+            if dns_status == "verified" && discovery::candidate_dns_domain(ctx, &host)?.is_some() {
+                prefix_catalog.for_addresses(&addresses, &passive)
+            } else {
+                Vec::new()
+            };
         let mut technology_input = observations.clone();
         technology_input.extend(http_services.iter().cloned());
         let technologies = crate::tasks::tech_catalog::from_stored(&technology_input);
@@ -530,6 +544,7 @@ pub async fn run(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
                 "asn": passive.get("asn").cloned().unwrap_or(Value::Null),
                 "organization": passive.get("organization").cloned().unwrap_or(Value::Null),
                 "country": passive.get("country").cloned().unwrap_or(Value::Null),
+                "attributions": attributions,
             },
             "sources": observations
                 .iter()
@@ -566,6 +581,7 @@ pub async fn run(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
         ctx.authorize_ip(crate::scope::canonical_ip(ip)?)?;
         let observations = ctx.observations_for_host(ip)?;
         let passive = provider_passive(&observations);
+        let attributions = prefix_catalog.for_addresses(&[ip.to_string()], &passive);
         let mut http = saved_http(&observations);
         let mut errors = Vec::new();
         let before_http = http_count;
@@ -610,7 +626,8 @@ pub async fn run(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
             "dns":{"status":"not_applicable","addresses":[ip],"records":{},"scope_status":"allowed"},
             "http":http,"http_errors":errors,"technologies":crate::tasks::tech_catalog::from_stored(&tech_input),
             "ports":{"confirmed":confirmed_ports(&observations),"passive_reported":passive.get("ports").cloned().unwrap_or_else(||json!([]))},
-            "network":{"asn":passive.get("asn"),"organization":passive.get("organization"),"country":passive.get("country")}});
+            "network":{"asn":passive.get("asn"),"organization":passive.get("organization"),"country":passive.get("country"),
+                "attributions":attributions}});
         outcome.enrichment(NewEnrichment {
             host: ip.to_string(),
             candidate_id: None,

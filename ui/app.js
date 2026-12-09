@@ -1433,8 +1433,11 @@
       content.appendChild(el("p", `Categories: ${(classification.categories || []).join(", ") || "none"}`));
       const reasons = classification.reasons || [];
       if (reasons.length) content.appendChild(el("ul", null, "details-list")).append(...reasons.map((reason) => el("li", `${reason.claim}: ${reason.basis}`)));
-      const hints = classification.surface_hints || [];
-      if (hints.length) content.appendChild(el("p", `Surface hints: ${hints.map((hint) => hint.name).join(", ")}`));
+      const hints = (classification.surface_hints || []).filter((hint) => !["unknown", "address-range", "asn-operator"].includes(hint.kind));
+      if (hints.length) {
+        content.appendChild(el("h3", "Platform and service evidence"));
+        content.appendChild(el("ul", null, "details-list")).append(...hints.map((hint) => el("li", `${hint.name} · ${hint.basis}`)));
+      }
     }
     const technologies = asset.technologies || [];
     if (technologies.length) content.appendChild(el("h3", "Detected technologies"));
@@ -1456,9 +1459,19 @@
     }
     if (asset.ports?.confirmed?.length) content.appendChild(table(["IP address", "Port", "State"], asset.ports.confirmed, (row, column) => column === "IP address" ? row.asset : column === "Port" ? row.data?.port : row.data?.state));
     if (asset.services?.length) content.appendChild(table(["Port", "Service", "Product", "Version"], asset.services, (row, column) => row.data?.[column.toLowerCase()]));
-    if (asset.network?.organization || asset.network?.asn || asset.network?.country) {
+    const attributions = asset.network?.attributions || [];
+    if (attributions.length) {
+      content.appendChild(el("h3", "IP attribution"));
+      content.appendChild(table(["IP address", "Role", "Organization", "Network / ASN", "Source"], attributions, (row, column) => {
+        if (column === "IP address") return row.ip;
+        if (column === "Role") return row.kind === "address-range" ? "Address range" : "ASN operator";
+        if (column === "Organization") return row.organization || row.provider || "unknown";
+        if (column === "Network / ASN") return row.network || (row.asn ? `AS${row.asn}` : "—");
+        return row.source;
+      }));
+    } else if (asset.network?.organization || asset.network?.asn || asset.network?.country) {
       content.appendChild(el("h3", "Network"));
-      content.appendChild(el("p", `Organization: ${asset.network?.organization || "unknown"} · ASN: ${asset.network?.asn || "unknown"} · country: ${asset.network?.country || "unknown"}`));
+      content.appendChild(el("p", `ASN organization: ${asset.network?.organization || "unknown"} · ASN: ${asset.network?.asn || "unknown"} · country: ${asset.network?.country || "unknown"}`));
     }
     if (!classification && !technologies.length && !asset.http?.length && !asset.dns?.length && !asset.services?.length) {
       content.appendChild(el("p", "No enrichment stored yet. Run Asset Discovery to collect and classify information about this Asset.", "muted"));

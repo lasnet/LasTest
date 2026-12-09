@@ -28,7 +28,16 @@ Scans организован в Recon и Vulnerability Analysis. Круглый 
 - **assets.classify** — локальная версионированная классификация и Tech routing по уже сохранённым данным: группы `wordpress`, `jira`, `grafana`, `nginx`, `php`, `spring`, `unknown`, категории, surface hints и раздельные `confidence`/`interest` с основаниями. Сеть не используется.
 - Пресет цепочки `Asset Discovery` выполняет `reverse.ip` → `assets.enrich` → `assets.classify` последовательно. Старые цепочки и `All in one` не меняются.
 - **WhatWeb** дополняет Active HTTP enrichment версиями Jenkins и jQuery. Worker использует эти два плагина WhatWeb 0.6.4 на временном снимке уже полученного HTTP-ответа. Снимок содержит заголовок версии `X-Jenkins` и пути из `script[src]`, извлечённые из первых 512 КиБ HTML. Результаты идут в существующий список технологий с источником `whatweb`. Стандартный Docker-образ содержит WhatWeb и задаёт `LASTEST_WHATWEB_PATH=/opt/whatweb/whatweb`. Для worker вне Docker установите WhatWeb отдельно и укажите абсолютный путь в `whatweb_path` или `LASTEST_WHATWEB_PATH`. При сбое или таймауте результат встроенного детектора сохраняется, причина пишется в лог worker.
+- **IP attribution** сопоставляет адреса выбранных IP Assets и проверенные A/AAAA адреса хостов с локальными префиксами. Встроенный справочник покрывает зарегистрированные диапазоны Tilda Publishing JSC и опубликованные адреса Cloudflare. Сохранённые данные Censys показывают оператора ASN отдельной строкой по каждому IP. CNAME может указать на Tilda, AWS, Azure, Google Cloud или Cloudflare. NS Tilda и Cloudflare указывают на DNS-делегирование. Классификация сохраняет основание каждого вывода. Данные показываются в Assets → Details и сохраняются в JSON обогащения. Атрибуция не меняет Scope и не создаёт целей. [RIPE Database — Tilda Publishing JSC](https://rest.db.ripe.net/ripe/organisation/ORG-TPL18-RIPE.json), [Cloudflare IP Ranges](https://www.cloudflare.com/ips/), [Tilda — подключение домена](https://help.tilda.cc/customdomain)
 - **hakrevdns**, **theHarvester**, ASN-перебор и поиск облачных хранилищ остаются вне текущего объёма. Встроенные признаки технологий доступны также в HTTP Probing.
+
+Дополнительные диапазоны можно задать файлом `ip-networks.json` в каталоге данных установки (`/data` в Compose). Worker читает необязательный файл до 1 МиБ при каждом запуске обогащения. Записи содержат канонический CIDR `network`, название `organization` и идентификатор `provider` из строчных латинских букв, цифр и дефиса. Для адреса выбирается наиболее конкретный префикс. При одинаковом префиксе запись файла имеет приоритет над встроенной.
+
+```json
+[
+  {"network": "203.0.113.0/24", "organization": "Example Hosting", "provider": "example-hosting"}
+]
+```
 
 ## Web Crawling
 

@@ -647,15 +647,28 @@ impl Db {
             "passive_reported": passive_ports,
         });
         asset["technologies"] = Value::Array(technologies);
+        let attributions: Vec<_> = latest
+            .as_ref()
+            .and_then(|value| value.pointer("/data/network/attributions"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|attribution| {
+                attribution["ip"]
+                    .as_str()
+                    .is_some_and(|ip| kind == "ip" && ip == canonical || linked_ips.contains(ip))
+            })
+            .cloned()
+            .collect();
         asset["network"] = json!({
             "asn": passive.get("asn").cloned().unwrap_or(Value::Null),
             "organization": passive.get("organization").cloned().unwrap_or(Value::Null),
             "country": passive.get("country").cloned().unwrap_or(Value::Null),
+            "attributions": attributions,
         });
         asset["candidate"] = candidate.unwrap_or(Value::Null);
         asset["enrichment"] = if kind == "host" || kind == "ip" {
-            self.latest_enrichment(project_id, &canonical)?
-                .unwrap_or(Value::Null)
+            latest.unwrap_or(Value::Null)
         } else {
             Value::Null
         };

@@ -9,8 +9,8 @@ use serde_json::json;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use support::{
-    as_pairs, call, cookie_headers, make_job, scope_rules, spawn_dns_response_server,
-    spawn_http_server, task_context, HttpResponse, TestEnv,
+    as_pairs, call, cookie_headers, encode_dns_name, make_job, scope_rules,
+    spawn_dns_response_server, spawn_http_server, task_context, HttpResponse, TestEnv,
 };
 
 #[tokio::test]
@@ -80,12 +80,11 @@ async fn asset_discovery_chain_uses_its_own_committed_stage_inputs() {
         .header("Content-Type", "application/json")
     })
     .await;
-    let dns = spawn_dns_response_server(|name, kind| {
-        if kind == 1 && name == "host.allowed.test" {
-            (0, vec![vec![203, 0, 113, 10]])
-        } else {
-            (3, Vec::new())
-        }
+    let dns = spawn_dns_response_server(|name, kind| match (name, kind) {
+        ("host.allowed.test", 1) => (0, vec![vec![203, 0, 113, 10]]),
+        ("host.allowed.test", 5) => (0, vec![encode_dns_name("site.tilda.ws")]),
+        ("host.allowed.test", 2) => (0, vec![encode_dns_name("ns1.nottildadns.com")]),
+        _ => (3, Vec::new()),
     })
     .await;
     let mut config = env.config.clone();
@@ -94,6 +93,13 @@ async fn asset_discovery_chain_uses_its_own_committed_stage_inputs() {
     config.http_timeout_seconds = 1;
     config.provider_min_interval_ms = 0;
     config.worker_poll_ms = 5;
+    std::fs::write(
+        config.data_dir.join("ip-networks.json"),
+        serde_json::to_vec(&json!([
+            {"network":"203.0.113.0/24","organization":"Broad Hosting","provider":"broad-hosting"},
+            {"network":"203.0.113.10/32","organization":"Fixture Hosting","provider":"fixture-hosting"}
+        ])).unwrap(),
+    ).unwrap();
     let (project, revision) = env.project_with_scope(
         "chain-run",
         scope_rules(&[("ip", "203.0.113.10"), ("tree", "allowed.test")]),
@@ -165,6 +171,34 @@ async fn asset_discovery_chain_uses_its_own_committed_stage_inputs() {
         .find(|row| row["hostname"] == "host.allowed.test")
         .expect("candidate from committed reverse.ip stage");
     assert_eq!(candidate["dns_status"], "verified");
+    let asset_id = candidate["asset_id"].as_str().unwrap();
+    let cookie = env.login_web().await;
+    let detail = call(
+        &env.app,
+        Method::GET,
+        &format!("/api/projects/{}/assets/{asset_id}", project.id),
+        None,
+        &as_pairs(&cookie_headers(&cookie)),
+    )
+    .await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
+    let asset = &detail.body["asset"];
+    assert_eq!(
+        asset["network"]["attributions"],
+        json!([{"ip":"203.0.113.10","network":"203.0.113.10/32",
+            "organization":"Fixture Hosting","provider":"fixture-hosting",
+            "kind":"address-range","source":"local-prefix-catalog"}])
+    );
+    let hints = asset["classification"]["surface_hints"].as_array().unwrap();
+    assert!(hints.iter().any(|hint| {
+        hint["name"] == "tilda"
+            && hint["kind"] == "website-builder"
+            && hint["basis"]
+                .as_str()
+                .map(|value| value.trim_end_matches('.'))
+                == Some("CNAME site.tilda.ws")
+    }));
+    assert!(!hints.iter().any(|hint| hint["name"] == "tilda-dns"));
     let classifications = env.db.classifications_for_project(&project.id, 10).unwrap();
     assert!(
         !classifications.is_empty(),
