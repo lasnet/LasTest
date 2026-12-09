@@ -37,6 +37,11 @@ Subdomain Enumeration берёт DNS name из Scope, ищет/проверяе�
 
 ## Settings
 
+Единый образец окон **Scans → Settings** зафиксирован в [ui-settings.md](ui-settings.md):
+группы задач с галочками, компактные числовые поля, две колонки на широком экране и одна
+на телефоне. DNS record types выбираются в меню с несколькими галочками; пустой выбор
+использует стандартные типы. Apply settings применяет изменения, Cancel отбрасывает черновик.
+
 Раздел Administration → Settings доступен администратору без выбора проекта. General меняет тему в текущем браузере.
 
 - В **API** у каждого провайдера одна строка с приложениями и действием для добавления или замены ключа. Для сохранённого ключа видны последние четыре символа. Worker использует его при старте задачи, без отдельной настройки ключа в Scans. Cert Spotter работает в Subfinder и Certificate Transparency, Censys PAT — в Subfinder и Asset Discovery (Reverse IP), SecurityTrails, Shodan и VirusTotal — в Subfinder.

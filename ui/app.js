@@ -2072,6 +2072,74 @@
 
   const scanTargetFields = new Set(["domains", "domain", "targets", "ips", "seeds", "base_urls"]);
 
+  // Shared by every module settings dialog; field order is reading/tab order too.
+  function scanSettingProperties(task) {
+    const properties = Object.entries(task.params_schema.properties || {});
+    if (task.name !== "dns.wordlist") return properties;
+    const order = ["concurrency", "rate_limit", "resolver", "wordlist"];
+    return properties.sort(([a], [b]) => (order.indexOf(a) < 0 ? order.length : order.indexOf(a))
+      - (order.indexOf(b) < 0 ? order.length : order.indexOf(b)));
+  }
+
+  function scanMultiSelect(task, key, property, selected, id, disabled) {
+    const menu = el("details", null, "scan-multiselect");
+    const trigger = el("summary"); trigger.id = id;
+    const value = el("span"); value.id = `${id}-value`;
+    trigger.setAttribute("aria-labelledby", `${id}-label ${value.id}`);
+    const options = el("div", null, "scan-multiselect-options");
+    options.setAttribute("role", "group"); options.setAttribute("aria-labelledby", `${id}-label`);
+    const update = () => {
+      const checked = [...options.querySelectorAll("input:checked")].map((input) => input.dataset.scanValue);
+      value.textContent = checked.length ? checked.join(", ") : "Select options";
+    };
+    for (const option of property.items.enum) {
+      const input = el("input"); input.type = "checkbox";
+      input.dataset.task = task.name; input.dataset.scanParam = key; input.dataset.scanValue = option;
+      input.checked = selected?.includes(option) || false; input.disabled = disabled;
+      input.addEventListener("change", update);
+      const label = el("label", null, "checkbox"); append(label, input, el("span", option));
+      options.appendChild(label);
+    }
+    trigger.setAttribute("aria-disabled", String(disabled));
+    if (disabled) { trigger.tabIndex = -1; trigger.addEventListener("click", (event) => event.preventDefault()); }
+    menu.addEventListener("toggle", () => {
+      if (!menu.open) return;
+      const bounds = menu.closest("dialog").getBoundingClientRect();
+      const rect = trigger.getBoundingClientRect();
+      const below = Math.min(innerHeight, bounds.bottom) - rect.bottom;
+      const above = rect.top - Math.max(0, bounds.top);
+      menu.classList.toggle("opens-up", below < options.offsetHeight + 4 && above > below);
+    });
+    append(trigger, value, svgIcon("chevron-down"));
+    append(menu, trigger, options); update();
+    return menu;
+  }
+
+  document.addEventListener("pointerdown", (event) => {
+    for (const menu of $$(".scan-multiselect[open]")) if (!menu.contains(event.target)) menu.open = false;
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const menus = $$(".scan-multiselect[open]");
+    if (!menus.length) return;
+    event.preventDefault(); event.stopPropagation();
+    for (const menu of menus) { menu.open = false; menu.querySelector("summary").focus(); }
+  }, true);
+
+  function scanExecutionLimits(task) {
+    const details = el("details", null, "scan-execution-limits");
+    details.appendChild(el("summary", "Execution limits"));
+    const list = el("dl");
+    for (const [key, value] of Object.entries(task.limits || {})) {
+      const item = el("div");
+      const label = key.replaceAll("_", " ").replace(/ seconds$/, " (seconds)").replace(/ bytes$/, " (bytes)");
+      append(item, el("dt", label[0].toUpperCase() + label.slice(1)), el("dd", typeof value === "number" ? countLabel.format(value) : String(value)));
+      list.appendChild(item);
+    }
+    details.appendChild(list);
+    return details;
+  }
+
   function scopeScanDomains() {
     const rules = state.scope?.rules || [];
     return [...new Set(rules.filter((rule) => !rule.exclusion && ["exact_domain", "subdomain_tree"].includes(rule.kind)
@@ -2308,21 +2376,26 @@
         fields.hidden = !choice.checked || !task.available;
         choice.addEventListener("change", () => { fields.hidden = !choice.checked; });
         const params = defaultScanParams(task);
-        if (module.id === "subdomains") {
-          const targets = scopeScanDomains();
-          fields.appendChild(el("p", targets.length ? `${targets.length} DNS names from project Scope: ${targets.join(", ")}` : "Add allowed DNS names to Scope first.", "muted field-hint"));
-        }
+        if (task.name === "subdomains.subfinder") fields.appendChild(el("p", "Subfinder discovers subdomains by querying public online sources, then verifies A/AAAA before adding them to Assets.", "muted field-hint"));
         if (task.name === "subdomains.discover") fields.appendChild(el("p", "Source: Cert Spotter (Certificate Transparency). Finds names published in TLS certificates, then verifies A/AAAA before adding them to Assets.", "muted field-hint"));
         if (task.name === "dns.records") fields.appendChild(el("p", "Query DNS records for names in project Scope. This does not discover subdomains by guessing names. Leave record types empty to query A, AAAA, CNAME, MX, NS and TXT.", "muted field-hint"));
-        for (const [key, property] of Object.entries(task.params_schema.properties || {})) {
+        for (const [key, property] of scanSettingProperties(task)) {
           if (hiddenScanField(task, key)) continue;
           const field = el("div", null, "field");
-          if (subdomainSettings) field.classList.add(`subdomain-setting-${key}`);
+          field.classList.add(`scan-setting-${key}`);
+          if (property.type === "integer") field.classList.add("scan-setting-number");
+          if (property.type === "array" && !property.items?.enum) field.classList.add("scan-setting-wide");
           const id = `scan-setting-${task.name.replaceAll(".", "-")}-${key}`;
           const label = el("label", scanFieldLabels[key] || key);
-          label.htmlFor = id;
+          label.htmlFor = id; label.id = `${id}-label`;
           let input;
-          if (task.name === "reverse.ip" && key === "sources") {
+          if (property.type === "array" && property.items?.enum && key !== "sources") {
+            const disabled = scanning || state.me?.role === "viewer";
+            const menu = scanMultiSelect(task, key, property, params[key] ?? property.default, id, disabled);
+            label.addEventListener("click", () => menu.querySelector("summary").focus());
+            append(field, label, menu); fields.appendChild(field);
+            continue;
+          } else if (task.name === "reverse.ip" && key === "sources") {
             const choices = el("fieldset", null, "source-choices");
             choices.appendChild(el("legend", "Sources"));
             for (const value of property.items.enum.filter((source) => source !== "censys")) {
@@ -2352,9 +2425,10 @@
               input.checked = params[key] ?? key === "resolve";
             } else {
               if (property.type === "integer") { input.type = "number"; input.min = property.minimum ?? 0; if (property.maximum !== undefined) input.max = property.maximum; }
-              input.value = Array.isArray(params[key]) ? params[key].join(input.tagName === "TEXTAREA" ? "\n" : ", ") : params[key] ?? property.default ?? "";
-              if (input.tagName === "TEXTAREA") input.rows = subdomainSettings ? 1 : 2;
-              input.placeholder = task.params_schema.required?.includes(key) ? "Required" : "Use task defaults";
+              const defaultValue = property.default ?? (property.type === "integer" ? task.limits?.[key === "limit" ? "max_urls" : key] : undefined);
+              input.value = Array.isArray(params[key]) ? params[key].join(input.tagName === "TEXTAREA" ? "\n" : ", ") : params[key] ?? defaultValue ?? "";
+              if (input.tagName === "TEXTAREA") input.rows = 2;
+              input.placeholder = task.params_schema.required?.includes(key) ? "Required" : property.type === "integer" ? "Default" : "Use task defaults";
             }
           }
           input.id = id;
@@ -2381,12 +2455,11 @@
           }
           const help = {
             wordlist: "Upload additional DNS wordlists in Settings → WordList.",
-            concurrency: "Parallel names in one dnsx process. Default: 8. The DNS request rate also applies to A/AAAA, retries and wildcard checks.",
-            rate_limit: "Maximum outgoing DNS requests per second for this wordlist. Default: 50. A and AAAA count separately. Lower values reduce DNS load.",
-            resolver: "Dedicated uses the installation’s wordlist DNS server. System uses the worker’s configured system DNS. The request limit applies to both.",
-            record_types: "A: IPv4 · AAAA: IPv6 · CNAME: aliases · MX: mail servers · NS: name servers · TXT: text records. Selected types are saved in the records artifact; A/AAAA are always checked for Assets.",
+            concurrency: "Parallel names in one dnsx process.",
+            rate_limit: "Maximum outgoing DNS requests per second for this wordlist. A and AAAA count separately.",
+            resolver: "Dedicated uses the installation’s wordlist DNS server. System uses system DNS.",
           };
-          if (help[key] && !(subdomainSettings && key === "record_types")) {
+          if (help[key]) {
             const hint = el("p", help[key], "muted field-hint");
             hint.id = `${id}-hint`;
             input.setAttribute("aria-describedby", hint.id);
@@ -2400,7 +2473,7 @@
           fields.appendChild(field);
         }
         section.appendChild(fields);
-        if (!subdomainSettings && Object.keys(task.limits).length) section.appendChild(el("p", `Limits · ${Object.entries(task.limits).map(([key, value]) => `${key.replaceAll("_", " ")} ${value}`).join(" · ")}`, "muted field-hint"));
+        if (!subdomainSettings && Object.keys(task.limits || {}).length) section.appendChild(scanExecutionLimits(task));
         content.appendChild(section);
       }
     }
@@ -2415,7 +2488,7 @@
       const schema = task.params_schema.properties[key];
       if (input.dataset.scanValue) {
         params[key] = $$("#scan-dialog-content [data-scan-value]").filter((node) => node.dataset.task === task.name && node.dataset.scanParam === key && node.checked).map((node) => node.dataset.scanValue);
-        if (!params[key].length) throw new Error("Select at least one Discovery source.");
+        if (!params[key].length && key === "sources") throw new Error("Select at least one Discovery source.");
         continue;
       }
       if (schema.type === "boolean") { params[key] = input.checked; continue; }

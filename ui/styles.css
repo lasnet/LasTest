@@ -715,34 +715,46 @@ dialog .button-row { justify-content: flex-end; }
 .scan-module-mode { margin-top: 3px; font-size: 13px; font-weight: 500; }
 .scan-launch { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 20px; }
 .scan-launch .primary { min-height: 44px; padding: 10px 16px; font-size: 15px; }
-#scan-module-dialog { width: min(740px, calc(100vw - 24px)); max-height: calc(100dvh - 40px); overflow-y: auto; }
+#scan-module-dialog { width: min(920px, calc(100vw - 24px)); max-height: calc(100dvh - 40px); overflow-y: auto; overscroll-behavior: contain; }
 .scan-dialog-heading { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
 .scan-dialog-heading button { min-width: 36px; min-height: 36px; font-size: 24px; line-height: 1; padding: 0; }
 #scan-dialog-content { display: grid; gap: 16px; }
-.scan-task-settings { min-width: 0; margin: 0; padding: 14px; border: 1px solid var(--rule); border-radius: 9px; }
+.scan-task-settings { min-width: 0; margin: 0; padding: 12px 18px 16px; border: 1px solid var(--rule); border-radius: var(--radius); }
 .scan-task-settings legend { max-width: 100%; padding: 0 6px; }
 .scan-task-settings .checkbox { display: flex; align-items: center; gap: 8px; }
 .scan-task-settings input[type="checkbox"] { width: 18px; height: 18px; min-height: 18px; margin: 0; padding: 0; flex: none; }
-.scan-task-fields { display: grid; gap: 12px; margin: 9px 0; }
-.scan-task-settings .field-hint { margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.scan-task-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px 32px; margin: 4px 0 0 28px; }
+.scan-task-fields > :is(p, fieldset), .scan-setting-wide { grid-column: 1 / -1; }
+.scan-task-fields > .field { align-content: start; gap: 8px; }
+.scan-task-fields :is(input:not([type="checkbox"]), select, summary) { min-height: 34px; padding: 5px 9px; }
+.scan-task-fields .field > :is(input, select) { max-width: 24rem; }
+.scan-task-fields .scan-setting-number > :is(input, select) { width: 9ch; max-width: 100%; font-variant-numeric: tabular-nums; }
+.scan-task-settings .field-hint { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.scan-task-fields > .scan-setting-record_types { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 12px 20px; }
+.scan-multiselect { position: relative; min-width: 180px; max-width: 100%; }
+.scan-multiselect > summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; border: 1px solid var(--control); border-radius: var(--control-radius); background: var(--paper); cursor: pointer; list-style: none; }
+.scan-multiselect > summary::-webkit-details-marker { display: none; }
+.scan-multiselect > summary:focus-visible, .scan-execution-limits > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.scan-multiselect > summary span { overflow-wrap: anywhere; }
+.scan-multiselect > summary .icon { width: 16px; height: 16px; flex: none; }
+.scan-multiselect > summary[aria-disabled="true"] { color: var(--disabled-ink); background: var(--disabled-surface); cursor: default; }
+.scan-multiselect-options { position: absolute; z-index: 2; inset: 100% 0 auto; margin-top: 4px; padding: 4px; max-height: min(280px, 40dvh); overflow-y: auto; overscroll-behavior: contain; background: var(--paper); border: 1px solid var(--control); border-radius: var(--control-radius); box-shadow: 0 8px 24px #14141b1a; }
+.scan-multiselect.opens-up .scan-multiselect-options { inset: auto 0 100%; margin: 0 0 4px; }
+.scan-multiselect-options .checkbox { min-height: 34px; padding: 4px 8px; border-radius: 4px; font-weight: 400; }
+.scan-multiselect-options .checkbox:focus-within { background: var(--soft); }
+@media (hover: hover) { .scan-multiselect-options .checkbox:hover { background: var(--soft); } }
+.scan-execution-limits { margin: 16px 0 0 28px; font-size: 12px; color: var(--muted); }
+.scan-execution-limits summary { cursor: pointer; }
+.scan-execution-limits dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 32px; margin: 12px 0 0; }
+.scan-execution-limits dl > div { min-width: 0; }
+.scan-execution-limits dd { margin: 2px 0 0; color: var(--ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .scan-planned { padding-top: 12px; border-top: 1px solid var(--rule); }
-.scan-subdomain-settings .scan-task-settings { padding: 10px 18px 14px; }
-.scan-subdomain-settings .scan-task-settings legend { padding-inline: 5px; }
-.scan-subdomain-settings .scan-task-fields { margin: 0 20px 0 28px; gap: 10px; }
-.scan-subdomain-settings .scan-task-settings .field-hint { margin-top: 0; font-size: 13px; }
-.scan-subdomain-settings .subdomain-setting-resolve { margin-left: -26px; gap: 10px; }
-.scan-subdomain-settings .subdomain-setting-resolve .field-hint { margin-left: 26px; }
-.scan-subdomain-settings .subdomain-setting-concurrency,
-.scan-subdomain-settings .subdomain-setting-wordlist { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 8px 12px; }
-.scan-subdomain-settings .subdomain-setting-concurrency select { width: 54px; min-height: 30px; padding: 2px 6px; }
-.scan-subdomain-settings .subdomain-setting-concurrency .field-hint { grid-column: 1 / -1; }
-.scan-subdomain-settings .subdomain-setting-wordlist { grid-template-columns: max-content minmax(120px, 200px) minmax(0, 1fr); }
-.scan-subdomain-settings .subdomain-setting-wordlist select { min-height: 30px; padding: 2px 6px; }
 @media (max-width: 600px) {
-  .scan-subdomain-settings .scan-task-settings { padding-inline: 10px; }
-  .scan-subdomain-settings .scan-task-fields { margin-right: 0; }
-  .scan-subdomain-settings .subdomain-setting-wordlist { grid-template-columns: max-content minmax(0, 1fr); }
-  .scan-subdomain-settings .subdomain-setting-wordlist .field-hint { grid-column: 1 / -1; }
+  .scan-task-settings { padding-inline: 12px; }
+  .scan-task-fields { grid-template-columns: minmax(0, 1fr); margin-left: 0; gap: 16px; }
+  .scan-task-fields :is(input:not([type="checkbox"]), select, summary), .scan-multiselect-options .checkbox { min-height: 44px; }
+  .scan-execution-limits { margin-left: 0; }
+  .scan-execution-limits dl { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 1100px) {
   .scans-layout { grid-template-columns: minmax(0, 1fr); }
