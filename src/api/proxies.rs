@@ -1,0 +1,268 @@
+use super::{authenticate, require, validate_origin, ApiError, ApiResult, AppState};
+use crate::db::proxies::{ProxyCheckConfig, SaveProxyListError, StoredProxyList};
+use crate::domain::Role;
+use crate::proxies::{self, StartCheckError};
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadProxyListBody {
+    filename: String,
+    contents: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunProxyCheckBody {
+    target_host: Option<String>,
+    target_port: Option<u16>,
+    timeout_seconds: Option<u64>,
+    negative_check_enabled: Option<bool>,
+    closed_target_host: Option<String>,
+    closed_target_port: Option<u16>,
+}
+
+fn list_summary(list: &StoredProxyList) -> Value {
+    let preview: Vec<_> = list.entries.iter().take(25).collect();
+    json!({
+        "id": list.id,
+        "filename": list.filename,
+        "uploaded_by": list.uploaded_by,
+        "uploaded_at": list.uploaded_at,
+        "total_lines": list.total_lines,
+        "valid_count": list.valid_count,
+        "invalid_count": list.invalid_count,
+        "preview": preview,
+        "invalid_entries": list.invalid_entries,
+    })
+}
+
+pub async fn status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<([(header::HeaderName, &'static str); 1], Json<Value>)> {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Admin)?;
+    state
+        .proxy_checker
+        .recover_orphaned_checks(&state.db)
+        .await
+        .map_err(ApiError::internal)?;
+    let list = state.db.get_proxy_list().map_err(ApiError::internal)?;
+    let check = match &list {
+        Some(list) => state
+            .db
+            .latest_proxy_check_for_list(&list.id)
+            .map_err(ApiError::internal)?,
+        None => None,
+    };
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "list": list.as_ref().map(list_summary),
+            "defaults": ProxyCheckConfig::default(),
+            "check": check,
+        })),
+    ))
+}
+
+pub async fn upload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<UploadProxyListBody>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Admin)?;
+    validate_origin(&Method::POST, &headers, Some(&session))?;
+
+    let filename = body.filename.trim();
+    if filename.is_empty()
+        || filename.chars().count() > 120
+        || filename.chars().any(char::is_control)
+        || filename.contains(['/', '\\'])
+        || !filename.to_ascii_lowercase().ends_with(".txt")
+    {
+        return Err(ApiError::bad_request(
+            "invalid_filename",
+            "Choose a .txt filename up to 120 characters",
+        ));
+    }
+    let (entries, invalid) = proxies::parse_proxy_list(&body.contents)
+        .map_err(|error| ApiError::bad_request("invalid_proxy_list", error.to_string()))?;
+
+    state
+        .proxy_checker
+        .recover_orphaned_checks(&state.db)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let list = state
+        .db
+        .save_proxy_list(&session.user.username, filename, &entries, &invalid)
+        .map_err(|error| match error {
+            SaveProxyListError::CheckRunning => ApiError::conflict(
+                "check_in_progress",
+                "Wait for the running SOCKS5 check to finish or cancel it before uploading a new list",
+            ),
+            SaveProxyListError::Other(err) => ApiError::internal(err),
+        })?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "list": list_summary(&list) })),
+    ))
+}
+
+pub async fn check(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<RunProxyCheckBody>>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Admin)?;
+    validate_origin(&Method::POST, &headers, Some(&session))?;
+
+    let defaults = ProxyCheckConfig::default();
+    let payload = body.map(|json| json.0).unwrap_or_default();
+    let check_config = ProxyCheckConfig {
+        target_host: payload.target_host.unwrap_or(defaults.target_host),
+        target_port: payload.target_port.unwrap_or(defaults.target_port),
+        timeout_seconds: payload.timeout_seconds.unwrap_or(defaults.timeout_seconds),
+        negative_check_enabled: payload
+            .negative_check_enabled
+            .unwrap_or(defaults.negative_check_enabled),
+        closed_target_host: payload
+            .closed_target_host
+            .unwrap_or(defaults.closed_target_host),
+        closed_target_port: payload
+            .closed_target_port
+            .unwrap_or(defaults.closed_target_port),
+    };
+
+    let run = proxies::start_proxy_check(
+        state.db.clone(),
+        (*state.config).clone(),
+        state.proxy_checker.clone(),
+        session.user.username.clone(),
+        check_config,
+    )
+    .await
+    .map_err(|error| match error {
+        StartCheckError::InvalidConfig(msg) => ApiError::bad_request("invalid_params", msg),
+        StartCheckError::NoList => ApiError::bad_request(
+            "no_proxy_list",
+            "Upload a .txt file with SOCKS5 proxies before running the check",
+        ),
+        StartCheckError::EmptyList => {
+            ApiError::bad_request("invalid_proxy_list", "Uploaded proxy list is empty")
+        }
+        StartCheckError::AlreadyRunning => {
+            ApiError::conflict("check_in_progress", "A SOCKS5 check is already running")
+        }
+        StartCheckError::Internal(err) => ApiError::internal(err),
+    })?;
+
+    Ok((StatusCode::ACCEPTED, Json(json!({ "check": run }))))
+}
+
+pub async fn cancel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Admin)?;
+    validate_origin(&Method::POST, &headers, Some(&session))?;
+
+    let cancelled = state.proxy_checker.cancel(None).await;
+    if let Some(check_id) = &cancelled {
+        state
+            .db
+            .audit(
+                &session.user.username,
+                "proxy_check.cancel",
+                "proxy_check",
+                Some(check_id),
+                &json!({}),
+            )
+            .map_err(ApiError::internal)?;
+    }
+    Ok(Json(json!({
+        "cancelled": cancelled.is_some(),
+        "check_id": cancelled,
+    })))
+}
+
+pub async fn export(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(format): Path<String>,
+) -> ApiResult<Response> {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Admin)?;
+
+    let content_type = match format.as_str() {
+        "txt" => "text/plain; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        _ => {
+            return Err(ApiError::not_found(
+                "unsupported proxy export format; use txt or json",
+            ))
+        }
+    };
+    let list = state
+        .db
+        .get_proxy_list()
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("no SOCKS5 proxy list uploaded"))?;
+    let run = state
+        .db
+        .latest_proxy_check_for_list(&list.id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::conflict("check_not_run", "run a SOCKS5 check first"))?;
+
+    let body = if format == "txt" {
+        let mut text = String::new();
+        for item in &run.alive {
+            if item.host.contains(':') {
+                text.push_str(&format!("[{}]:{}\n", item.host, item.port));
+            } else {
+                text.push_str(&format!("{}:{}\n", item.host, item.port));
+            }
+        }
+        text.into_bytes()
+    } else {
+        let mut data = serde_json::to_vec_pretty(&run.alive).map_err(ApiError::internal)?;
+        data.push(b'\n');
+        data
+    };
+
+    state
+        .db
+        .audit(
+            &session.user.username,
+            "proxy_list.export",
+            "proxy_check",
+            Some(&run.id),
+            &json!({"format": format, "alive_count": run.alive.len()}),
+        )
+        .map_err(ApiError::internal)?;
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"socks5-alive.{format}\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        body,
+    )
+        .into_response())
+}

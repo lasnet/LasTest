@@ -38,6 +38,8 @@
     users: null,
     audit: null,
     settingsProviders: null,
+    proxies: null,
+    proxyAction: "",
     view: "dashboard",
     assetsTab: "hosts",
     settingsTab: "general",
@@ -261,10 +263,17 @@
     state.dnsWordlists = [];
     state.maxDnsWordlistBytes = 1024 * 1024;
     state.users = state.audit = state.settingsProviders = null;
+    state.proxies = null;
+    state.proxyAction = "";
+    $("#proxy-upload-form").reset();
+    $("#proxies-error").textContent = "";
+    for (const id of ["list-summary", "metrics", "check-status", "alive", "failed"]) {
+      $(`#proxies-${id}`).replaceChildren();
+    }
     $("#users-list").replaceChildren();
     $("#audit-list").replaceChildren();
     $("#settings-wordlists").replaceChildren();
-    markForRender(renderUsers, renderAudit, renderSettingsProviders, renderSettingsWordlists, renderProviderCatalog);
+    markForRender(renderUsers, renderAudit, renderSettingsProviders, renderSettingsWordlists, renderProviderCatalog, renderProxies);
     $("#login-view").hidden = false;
     $("#setup-form").hidden = true;
     $("#login-form").hidden = false;
@@ -465,7 +474,7 @@
     const hash = location.hash.slice(1);
     const view = hash.startsWith("settings/") ? "settings" : hash.startsWith("assets/") ? "assets" : hash;
     state.view = views.some((node) => node.dataset.view === view) ? view : "dashboard";
-    if (["users", "settings"].includes(state.view) && state.me.role !== "admin") state.view = "dashboard";
+    if (adminViews.has(state.view) && state.me.role !== "admin") state.view = "dashboard";
     for (const node of views) node.toggleAttribute("hidden", node.dataset.view !== state.view);
     for (const node of viewHeadings) node.toggleAttribute("hidden", node.dataset.viewHeading !== state.view);
     for (const node of viewLinks) {
@@ -479,7 +488,7 @@
     if (previous !== currentSection()) notice("");
     renderCurrent();
     if (state.view === "scans") updateScanLaunch();
-    refreshAndPoll();
+    refreshAndPoll(state.view === "proxies" && previous !== currentSection());
   }
 
   const views = $$("[data-view]");
@@ -487,6 +496,7 @@
   const viewLinks = $$("[data-view-link]");
   const settingsTabs = $$("[data-settings-tab]");
   const assetsTabs = $$("[data-assets-tab]");
+  const adminViews = new Set(["users", "settings", "proxies"]);
   let editingProvider = null;
 
   function selectTab(tabs, key, name) {
@@ -539,6 +549,134 @@
     }));
   }
 
+  const proxyEndpoint = "/api/admin/proxies";
+  const proxyFields = {
+    target_host: "target-host",
+    target_port: "target-port",
+    timeout_seconds: "timeout",
+    negative_check_enabled: "negative-check",
+    closed_target_host: "closed-host",
+    closed_target_port: "closed-port",
+  };
+
+  function loadProxies(force = false) {
+    if (state.proxyAction) return;
+    return loadResource("proxies", proxyEndpoint, (data) => {
+      if (!state.proxies) {
+        const config = data.check?.config || data.defaults;
+        for (const [key, id] of Object.entries(proxyFields)) {
+          const field = $(`#proxies-${id}`);
+          if (field.type === "checkbox") field.checked = config[key];
+          else field.value = config[key];
+        }
+      }
+      if (sameContent(state.proxies, data)) return;
+      state.proxies = data;
+      markForRender(renderProxies);
+    }, { force });
+  }
+
+  function updateProxyControls() {
+    const { list, check } = state.proxies || {};
+    const running = check?.status === "running";
+    const busy = Boolean(state.proxyAction) || !state.proxies;
+    const file = $("#proxies-file");
+    file.disabled = busy || running;
+    $("#proxies-upload-button").disabled = file.disabled || !file.files.length;
+    $("#proxies-run-button").disabled = busy || running || !list;
+    $("#proxies-cancel-button").hidden = !running;
+    $("#proxies-cancel-button").disabled = busy;
+    for (const format of ["txt", "json"]) {
+      $(`#proxies-export-${format}`).disabled = busy || running || !check?.alive_count;
+    }
+    const negativeEnabled = $("#proxies-negative-check").checked;
+    for (const id of Object.values(proxyFields)) {
+      $(`#proxies-${id}`).disabled = busy || running || (!negativeEnabled && id.startsWith("closed-"));
+    }
+  }
+
+  function proxyAddress(row) {
+    if (row.source_line !== undefined) return row.source_line;
+    const host = row.host.includes(":") ? `[${row.host}]` : row.host;
+    return `${host}:${row.port}`;
+  }
+
+  function renderProxies() {
+    const { list, check } = state.proxies || {};
+    updateProxyControls();
+    const summary = $("#proxies-list-summary");
+    if (list) {
+      summary.replaceChildren(el("strong", list.filename),
+        ` · ${countLabel.format(list.valid_count)} valid · ${countLabel.format(list.invalid_count)} invalid`);
+    } else {
+      summary.textContent = state.proxies ? "No list uploaded." : "Loading SOCKS5 status…";
+    }
+
+    const metrics = $("#proxies-metrics");
+    const status = $("#proxies-check-status");
+    const alive = $("#proxies-alive");
+    const failed = $("#proxies-failed");
+    metrics.hidden = !check;
+    if (check) {
+      metrics.replaceChildren(
+        renderMetric("Entries", check.total, "info"), renderMetric("Checked", check.checked, "ips"),
+        renderMetric("Alive", check.alive_count, "low"), renderMetric("Failed", check.failed_count, "critical"),
+      );
+      status.replaceChildren(
+        el("span", check.status === "completed" ? "Completed" : jobStatusLabel(check.status),
+          `badge ${check.status === "completed" ? "ok" : statusClass(check.status)}`),
+      );
+      if (check.status === "running") {
+        status.appendChild(el("span", `${countLabel.format(check.checked)} of ${countLabel.format(check.total)} checked`));
+      }
+      if (check.error) status.appendChild(el("span", check.error, "muted"));
+    } else {
+      metrics.replaceChildren();
+      status.replaceChildren();
+    }
+
+    const aliveRows = check?.alive || [];
+    const failedRows = check?.failed || list?.invalid_entries || [];
+    let aliveMessage = "Run a check to see working proxies.";
+    if (check) aliveMessage = check.status === "running" ? "Waiting for results…" : "No working proxies found.";
+    alive.replaceChildren(aliveRows.length ? table(["Proxy", "Latency (ms)", "Negative check"], aliveRows,
+      (row, column) => ({ Proxy: proxyAddress(row), "Latency (ms)": row.latency_ms, "Negative check": row.negative_check_note })[column])
+      : el("p", aliveMessage, "empty"));
+    failed.replaceChildren(failedRows.length ? table(["Proxy or input line", "Reason"], failedRows,
+      (row, column) => column === "Reason" ? row.error : proxyAddress(row))
+      : el("p", "No failed results or invalid entries.", "empty"));
+  }
+
+  async function changeProxies(action, body) {
+    const user = state.me;
+    if (state.proxyAction || user?.role !== "admin") return;
+    state.proxyAction = action;
+    const error = $("#proxies-error");
+    error.textContent = "";
+    invalidateResources("proxies");
+    updateProxyControls();
+    try {
+      const payload = await body();
+      if (user !== state.me) return;
+      const result = await api(`${proxyEndpoint}/${action}`, { method: "POST", body: payload });
+      if (user !== state.me) return;
+      if (action === "upload") {
+        $("#proxy-upload-form").reset();
+        state.proxies = { ...state.proxies, list: result.list, check: null };
+      } else if (action === "check") {
+        state.proxies = { ...state.proxies, check: result.check };
+      }
+    } catch (err) {
+      if (user === state.me) error.textContent = err.message;
+    } finally {
+      if (user === state.me) {
+        state.proxyAction = "";
+        markForRender(renderProxies);
+        if (state.view === "proxies") await refreshAndPoll(true);
+      }
+    }
+  }
+
   const projectRenderers = [
     renderDashboard, renderScope, renderScopeHistory, renderScanModules, renderJobs, renderAssets,
     renderCandidates, renderAssetUrls, renderFindings,
@@ -558,6 +696,7 @@
     "assets/urls": [renderAssetUrls],
     findings: [renderFindings],
     users: [renderUsers, renderAudit],
+    proxies: [renderProxies],
     "settings/api": [renderSettingsProviders],
     "settings/wordlist": [renderSettingsWordlists],
   };
@@ -590,6 +729,7 @@
     "assets/urls": [loadAssetUrls],
     findings: [loadDashboard],
     users: [loadAdmin],
+    proxies: [loadProxies],
     "settings/api": [loadSettingsProviders],
     "settings/wordlist": [loadTaskTypes],
   };
@@ -599,7 +739,7 @@
     const user = state.me;
     const projectId = state.projectId;
     if (!user) return;
-    if (!projectId && !["users", "settings"].includes(state.view)) return;
+    if (!projectId && !adminViews.has(state.view)) return;
     try {
       await Promise.all(loaders.map((load) => load(force)));
     } catch (error) {
@@ -622,7 +762,15 @@
   }
 
   function schedulePoll(version) {
-    if (version !== pollVersion || document.hidden || !state.me || !state.projectId) return;
+    if (version !== pollVersion || document.hidden || !state.me) return;
+    if (state.view === "proxies") {
+      pollTimer = setTimeout(async () => {
+        await refreshCurrent(true);
+        schedulePoll(version);
+      }, state.proxies?.check?.status === "running" ? 1000 : dataMaxAge);
+      return;
+    }
+    if (!state.projectId) return;
     if (state.view !== "dashboard" && state.view !== "scans") return;
     const dashboard = state.view === "dashboard";
     const jobs = dashboard ? state.dashboard?.jobs : state.jobs;
@@ -1771,6 +1919,59 @@
       button.disabled = nameField.disabled = fileField.disabled = false;
     }
   });
+
+  $("#proxies-file").addEventListener("change", updateProxyControls);
+  $("#proxies-negative-check").addEventListener("change", updateProxyControls);
+  $("#proxy-upload-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if ($("#proxies-upload-button").disabled) return;
+    const file = $("#proxies-file").files[0];
+    changeProxies("upload", async () => {
+      if (!file.name.toLowerCase().endsWith(".txt")) throw new Error("Choose a TXT file.");
+      if (file.size > 1024 * 1024) throw new Error("TXT file must be at most 1 MiB.");
+      let contents;
+      try { contents = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()); }
+      catch { throw new Error("Choose a TXT file encoded as UTF-8."); }
+      return { filename: file.name, contents };
+    });
+  });
+
+  $("#proxies-run-button").addEventListener("click", () => changeProxies("check", () => {
+    const options = {};
+    const negativeEnabled = $("#proxies-negative-check").checked;
+    for (const [key, id] of Object.entries(proxyFields)) {
+      if (!negativeEnabled && id.startsWith("closed-")) continue;
+      const field = $(`#proxies-${id}`);
+      if (field.type === "number") {
+        const value = field.valueAsNumber;
+        if (!Number.isInteger(value) || value < Number(field.min) || value > Number(field.max)) {
+          throw new Error(`${field.labels[0].textContent} must be an integer between ${field.min} and ${field.max}.`);
+        }
+        options[key] = value;
+      } else options[key] = field.type === "checkbox" ? field.checked : field.value.trim();
+    }
+    return options;
+  }));
+  $("#proxies-cancel-button").addEventListener("click", () => changeProxies("cancel", () => ({})));
+  for (const format of ["txt", "json"]) {
+    $(`#proxies-export-${format}`).addEventListener("click", async () => {
+      const error = $("#proxies-error");
+      error.textContent = "";
+      try {
+        const blob = await apiBytes(`${proxyEndpoint}/export/${format}`);
+        const url = URL.createObjectURL(blob);
+        const link = el("a");
+        link.href = url;
+        link.download = `socks5-alive.${format}`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        if (state.me?.role === "admin") error.textContent = err.message;
+      }
+    });
+  }
   $(".sidebar").addEventListener("keydown", (event) => {
     if (event.key === "Escape" && menuButton.getAttribute("aria-expanded") === "true") {
       menuButton.focus();

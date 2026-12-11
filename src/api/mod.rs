@@ -7,6 +7,7 @@ pub mod dashboard;
 pub mod discovery;
 pub mod jobs;
 pub mod projects;
+pub mod proxies;
 mod settings;
 pub mod static_ui;
 
@@ -14,6 +15,7 @@ use crate::auth::{bearer_token, parse_cookie, require_role, AuthService, SESSION
 use crate::config::Config;
 use crate::db::Db;
 use crate::domain::{Role, User};
+use crate::proxies::ProxyCheckerState;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -29,6 +31,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db: Db,
     pub auth: AuthService,
+    pub proxy_checker: Arc<ProxyCheckerState>,
 }
 
 impl AppState {
@@ -38,6 +41,7 @@ impl AppState {
             config: Arc::new(config),
             db,
             auth,
+            proxy_checker: Arc::new(ProxyCheckerState::new()),
         }
     }
 }
@@ -313,6 +317,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/users/{id}", axum::routing::patch(admin::update_user))
         .route("/api/audit", get(admin::audit))
+        .route("/api/admin/proxies", get(proxies::status))
+        .route(
+            "/api/admin/proxies/upload",
+            post(proxies::upload).layer(DefaultBodyLimit::max(
+                crate::proxies::MAX_PROXY_LIST_BYTES * 2 + 1024,
+            )),
+        )
+        .route("/api/admin/proxies/check", post(proxies::check))
+        .route("/api/admin/proxies/cancel", post(proxies::cancel))
+        .route("/api/admin/proxies/export/{format}", get(proxies::export))
         .route("/", get(static_ui::index))
         .route("/app.js", get(static_ui::app_js))
         .route("/theme.js", get(static_ui::theme_js))

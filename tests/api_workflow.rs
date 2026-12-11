@@ -9,6 +9,185 @@ use std::sync::Arc;
 use support::{call, spawn_http_server, HttpResponse, TestEnv};
 
 #[tokio::test]
+async fn socks5_list_validation_reports_rejected_entries_without_network_access() {
+    let env = TestEnv::new();
+    let cookie = env.login_web().await;
+    let headers = [
+        ("Host", "localhost"),
+        ("Origin", "http://localhost"),
+        ("Cookie", &cookie),
+    ];
+    let base = "/api/admin/proxies";
+    let unauthed = call(&env.app, Method::GET, base, None, &[]).await;
+    assert_eq!(unauthed.status, StatusCode::UNAUTHORIZED);
+    let uploaded = call(
+        &env.app,
+        Method::POST,
+        &format!("{base}/upload"),
+        Some(json!({"filename": "socks.txt", "contents": "# input\n169.254.169.254:1080\ninvalid\n"})),
+        &headers,
+    )
+    .await;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{}", uploaded.text);
+    assert_eq!(uploaded.body["list"]["valid_count"], 1);
+    assert_eq!(uploaded.body["list"]["invalid_count"], 1);
+    let started = call(
+        &env.app,
+        Method::POST,
+        &format!("{base}/check"),
+        Some(json!({})),
+        &headers,
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.text);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let response = call(&env.app, Method::GET, base, None, &headers).await;
+            assert_eq!(response.status, StatusCode::OK);
+            if response.body["check"]["status"] != "running" {
+                break response.body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["check"]["status"], "completed");
+    assert_eq!(result["check"]["checked"], 2);
+    assert_eq!(result["check"]["failed_count"], 2);
+    assert_eq!(result["check"]["failed"][0]["source_line"], "invalid");
+    assert_eq!(result["check"]["failed"][1]["host"], "169.254.169.254");
+}
+
+#[tokio::test]
+async fn admin_uploads_checks_and_exports_a_socks5_list_without_a_project() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
+
+    let env = TestEnv::new();
+    let cookie = env.login_web().await;
+    let headers = [
+        ("Host", "localhost"),
+        ("Origin", "http://localhost"),
+        ("Cookie", &cookie),
+    ];
+    let status = "/api/admin/proxies";
+    let upload = "/api/admin/proxies/upload";
+    let check = "/api/admin/proxies/check";
+    let unauthenticated = call(&env.app, Method::GET, status, None, &[]).await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+    let before_upload = call(&env.app, Method::POST, check, Some(json!({})), &headers).await;
+    assert_eq!(before_upload.body["error"]["code"], "no_proxy_list");
+
+    let release = Arc::new(Semaphore::new(0));
+    let mut proxies = Vec::new();
+    let mut fixtures = Vec::new();
+    for rejects_closed_port in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        proxies.push(listener.local_addr().unwrap());
+        let release = release.clone();
+        fixtures.push(tokio::spawn(async move {
+            for port in [8443u16, 8444] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                if port == 8443 {
+                    release.acquire().await.unwrap().forget();
+                }
+                stream.write_all(&[5, 0]).await.unwrap();
+                let mut request = [0; 10];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request[..8], &[5, 1, 0, 1, 127, 0, 0, 1]);
+                assert_eq!(&request[8..], &port.to_be_bytes());
+                let reply = if port == 8444 && rejects_closed_port {
+                    5
+                } else {
+                    0
+                };
+                stream
+                    .write_all(&[5, reply, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+
+    let list = json!({"filename": "socks.txt", "contents": format!(
+        "\u{feff}# SOCKS5 fixtures\r\n{}\r\n{}\r\n{}\r\ninvalid\r\n", proxies[0], proxies[0], proxies[1]
+    )});
+    let uploaded = call(&env.app, Method::POST, upload, Some(list.clone()), &headers).await;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{}", uploaded.text);
+    assert_eq!(uploaded.body["list"]["valid_count"], 2);
+    assert_eq!(uploaded.body["list"]["invalid_count"], 1);
+
+    let params = json!({"target_host": "127.0.0.1", "target_port": 8443,
+        "closed_target_host": "127.0.0.1", "closed_target_port": 8444});
+    let (first, second) = tokio::join!(
+        call(
+            &env.app,
+            Method::POST,
+            check,
+            Some(params.clone()),
+            &headers
+        ),
+        call(&env.app, Method::POST, check, Some(params), &headers),
+    );
+    let (started, conflict) = if first.status == StatusCode::ACCEPTED {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.text);
+    assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.text);
+    let replacement = call(&env.app, Method::POST, upload, Some(list), &headers).await;
+    assert_eq!(replacement.status, StatusCode::CONFLICT);
+    let running = call(&env.app, Method::GET, status, None, &headers).await;
+    assert_eq!(running.body["check"]["id"], started.body["check"]["id"]);
+    assert_eq!(running.body["check"]["status"], "running");
+
+    // Let both local fixture servers answer their positive and negative probes.
+    release.add_permits(fixtures.len());
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        for task in fixtures {
+            task.await.unwrap();
+        }
+        loop {
+            let response = call(&env.app, Method::GET, status, None, &headers).await;
+            assert_eq!(response.status, StatusCode::OK);
+            if response.body["check"]["status"] != "running" {
+                break response.body;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["check"]["status"], "completed");
+    assert_eq!(result["check"]["checked"], 3);
+    assert_eq!(result["check"]["alive_count"], 1);
+    assert_eq!(result["check"]["failed_count"], 2);
+    assert_eq!(result["check"]["alive"][0]["port"], proxies[0].port());
+    assert_eq!(result["check"]["failed"][0]["source_line"], "invalid");
+    assert!(result["check"]["failed"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("negative check unexpectedly succeeded"));
+    let export = call(
+        &env.app,
+        Method::GET,
+        "/api/admin/proxies/export/txt",
+        None,
+        &headers,
+    )
+    .await;
+    assert_eq!(export.status, StatusCode::OK);
+    assert_eq!(export.text, format!("{}\n", proxies[0]));
+}
+
+#[tokio::test]
 async fn scope_approval_idempotency_dashboard_evidence_and_reports() {
     let env = TestEnv::new();
     let cookie = env.login_web().await;
