@@ -555,6 +555,49 @@ async fn socks4_combined_proxies_use_the_validated_ip_and_respect_closed_ports()
 }
 
 #[tokio::test]
+async fn direct_verification_demotes_false_proxy_open_results() {
+    let env = TestEnv::new();
+    let first = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let second = spawn_socks5_proxy(SocksBehavior::Open).await;
+    save_combined_proxies(
+        &env,
+        &[
+            (SocksProtocol::Socks5, first.addr.port()),
+            (SocksProtocol::Socks5, second.addr.port()),
+        ],
+    );
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    };
+    let scope = Scope::new(scope_rules(&[("ip", "127.0.0.1")])).unwrap();
+    let ctx = task_context(&env, scope, "combined-direct-verify");
+    let job = make_job(
+        "tcp.connect",
+        json!({
+            "ips": ["127.0.0.1"],
+            "ports": [closed_port],
+            "use_combined_proxies": true,
+            "proxy_attempts": 2,
+            "proxy_confirmations": 1,
+            "verify_open_directly": true
+        }),
+    );
+    let outcome = network::run_tcp(&job, &ctx).await.unwrap();
+    assert!(outcome.result["confirmed_ports"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(outcome.result["candidate_ports"][0]["state"], "candidate");
+    assert_eq!(
+        outcome.result["candidate_ports"][0]["direct_verification"],
+        "closed"
+    );
+}
+
+#[tokio::test]
 async fn proxies_checked_without_the_negative_sanity_check_are_not_trusted() {
     let env = TestEnv::new();
     let first = spawn_socks5_proxy(SocksBehavior::Open).await;

@@ -2316,6 +2316,7 @@
   let settingsModule = null;
   let settingsUseProxies = false;
   let settingsProxySource = "combined";
+  let settingsVerifyDirect = false;
 
   function moduleTasks(module) {
     return module.tasks.map((name) => state.taskTypes.find((task) => task.name === name)).filter(Boolean);
@@ -2481,7 +2482,7 @@
       || (task.name === "reverse.ip" && ["providers", "use_configured_censys"].includes(key))
       || (task.name === "dns.wordlist" && key === "words")
       || ((task.name === "tcp.connect" || task.name === "nmap.profile") && ["use_combined_proxies", "proxy_list_id"].includes(key))
-      || (task.name === "tcp.connect" && key === "proxy_profile");
+      || (task.name === "tcp.connect" && ["proxy_profile", "verify_open_directly"].includes(key));
   }
 
   function defaultScanParams(task) {
@@ -2519,6 +2520,10 @@
     return `lastest.proxies.source.${state.projectId}.${module.id}`;
   }
 
+  function proxyVerifyKey(module) {
+    return `lastest.proxies.verify.${state.projectId}.${module.id}`;
+  }
+
   function savedProxyScan(module) {
     try { return localStorage.getItem(proxyScanKey(module)) === "1"; } catch (_) { return false; }
   }
@@ -2538,6 +2543,14 @@
 
   function rememberProxySource(module, source) {
     try { localStorage.setItem(proxySourceKey(module), source || "combined"); } catch (_) {}
+  }
+
+  function savedProxyVerify(module) {
+    try { return localStorage.getItem(proxyVerifyKey(module)) === "1"; } catch (_) { return false; }
+  }
+
+  function rememberProxyVerify(module, enabled) {
+    try { localStorage.setItem(proxyVerifyKey(module), enabled ? "1" : "0"); } catch (_) {}
   }
 
   function loadProxyAvailability(force = false) {
@@ -2784,6 +2797,12 @@
       select.hidden = !settingsUseProxies;
       select.disabled = scanning || state.me?.role === "viewer" || !settingsUseProxies;
     }
+    const verifyWrap = $("#scan-verify-direct-wrap");
+    if (verifyWrap) {
+      verifyWrap.hidden = !settingsUseProxies;
+      const verify = verifyWrap.querySelector("input");
+      if (verify) verify.disabled = scanning || state.me?.role === "viewer" || !settingsUseProxies;
+    }
     if (hint) hint.textContent = proxyScanHintText(module, toggle.checked);
     updateProxyParamFields();
   }
@@ -2810,9 +2829,20 @@
       refreshProxyScanControl(module);
     });
     append(sourceField, sourceLabel, select);
+    const verifyWrap = el("div", null, "scan-verify-direct");
+    verifyWrap.id = "scan-verify-direct-wrap";
+    const verifyLabel = el("label", null, "checkbox");
+    const verify = el("input");
+    verify.type = "checkbox";
+    verify.id = "scan-verify-direct";
+    verify.checked = settingsVerifyDirect;
+    verify.addEventListener("change", () => { settingsVerifyDirect = verify.checked; });
+    append(verifyLabel, verify, el("span", "Verify confirmed ports directly from the worker"));
+    verifyWrap.appendChild(verifyLabel);
+    verifyWrap.appendChild(el("p", "Only ports that already received enough proxy votes are rechecked with a direct TCP connect. Disable when the worker cannot reach the target directly.", "muted field-hint"));
     const hint = el("p", null, "muted field-hint");
     hint.id = "scan-use-proxies-hint";
-    append(wrap, label, sourceField, hint);
+    append(wrap, label, sourceField, verifyWrap, hint);
     fillProxySourceOptions(select);
     return wrap;
   }
@@ -2824,6 +2854,7 @@
     settingsTargetIds = new Set(savedTargetIds(module));
     settingsUseProxies = module.id === "ports" && action === "settings" ? savedProxyScan(module) : false;
     settingsProxySource = module.id === "ports" && action === "settings" ? savedProxySource(module) : "combined";
+    settingsVerifyDirect = module.id === "ports" && action === "settings" ? savedProxyVerify(module) : false;
     $("#scan-dialog-title").textContent = `${module.title} · ${action === "settings" ? "Settings" : "Information"}`;
     $("#scan-settings-error").textContent = "";
     const content = $("#scan-dialog-content");
@@ -3063,6 +3094,7 @@
       if (settingsModule.id === "ports") {
         rememberProxyScan(settingsModule, settingsUseProxies);
         rememberProxySource(settingsModule, settingsProxySource);
+        rememberProxyVerify(settingsModule, settingsVerifyDirect);
       }
       if (!["subdomains", "assets"].includes(settingsModule.id)) {
         targetSelections.set(settingsModule.id, new Set(settingsTargetIds));
@@ -3092,6 +3124,7 @@
       const portsModule = scanModules.find((module) => module.id === "ports");
       const useProxies = selectedModules.has("ports") && savedProxyScan(portsModule);
       const proxySource = useProxies ? savedProxySource(portsModule) : "combined";
+      const verifyDirect = useProxies && savedProxyVerify(portsModule);
       if (useProxies) {
         await loadProxyAvailability(true);
         const count = selectedProxyWorkingCount(state.proxyAvailability, proxySource);
@@ -3136,9 +3169,11 @@
               }
               if (proxySource === "combined") params.use_combined_proxies = true;
               else params.proxy_list_id = proxySource;
+              params.verify_open_directly = verifyDirect;
             } else {
               delete params.proxy_attempts;
               delete params.proxy_confirmations;
+              delete params.verify_open_directly;
             }
           }
           const runs = task.name === "dns.wordlist" ? scopeScanDomains().map((domain) => ({ ...params, domain })) : [params];

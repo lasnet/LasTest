@@ -184,6 +184,9 @@ button.icon-button { width: 34px; min-height: 34px; padding: 0; border-color: tr
 .scan-connection-settings select { min-height: 34px; }
 .scan-connection-settings input[type="checkbox"] { width: 18px; height: 18px; min-height: 18px; padding: 0; margin: 0; flex: none; }
 .scan-connection-settings .field-hint { margin: 0; }
+.scan-verify-direct { display: grid; gap: 4px; }
+.scan-verify-direct .checkbox { display: flex; align-items: center; gap: 8px; }
+.scan-verify-direct .field-hint { font-size: 13px; }
 .target-picker-tools { flex-wrap: wrap; margin-block: 14px; }
 #scan-dialog-content .source-choices { min-width: 0; border: 0; padding: 0; margin: 0; display: grid; gap: 8px; }
 #scan-dialog-content .source-choices legend { margin-bottom: 8px; padding: 0; font-weight: 500; }
