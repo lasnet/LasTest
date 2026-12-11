@@ -62,37 +62,23 @@ jobs:
       published_image: ${{ steps.publish.outputs.image }}
     steps:
       - uses: actions/checkout@v6
-      - name: Start temporary insecure registry for CI only
-        run: |
-          echo '{"insecure-registries":["localhost:5000"]}' | sudo tee /etc/docker/daemon.json >/dev/null
-          sudo systemctl restart docker
-          docker run -d --name lastest-e2e-registry -p 5000:5000 registry:2
-          for _ in $(seq 1 30); do
-            if curl -fsS http://localhost:5000/v2/ >/dev/null; then break; fi
-            sleep 1
-          done
       - name: Build image
+        id: local
         run: |
           docker build --pull -f Dockerfile \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -t localhost:5000/lastest:ci .
-      - name: Publish to temporary registry
-        run: docker push localhost:5000/lastest:ci
-      - name: Resolve immutable digest
-        id: digest
-        run: |
-          IMAGE="$(docker inspect --format '{{index .RepoDigests 0}}' localhost:5000/lastest:ci)"
-          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+            -t lastest:ci .
+          image="$(docker image inspect --format '{{.Id}}' lastest:ci)"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
       - name: Compose pull/up/ps
         env:
-          LASTEST_IMAGE: ${{ steps.digest.outputs.image }}
+          LASTEST_IMAGE: ${{ steps.local.outputs.image }}
           LASTEST_PORT: "18080"
           LASTEST_SECURE_COOKIES: "false"
           LASTEST_INTERNAL_RANGES: "127.0.0.0/8"
         run: |
           docker compose config -q
-          docker compose pull
           docker compose up -d --no-build
           docker compose ps
           for _ in $(seq 1 60); do
@@ -103,7 +89,7 @@ jobs:
           docker compose down -v
       - name: End-to-end image scenario
         env:
-          LASTEST_IMAGE: ${{ steps.digest.outputs.image }}
+          LASTEST_IMAGE: ${{ steps.local.outputs.image }}
         run: ./scripts/e2e.sh
 
       - name: Publish the tested dev image to GHCR
@@ -115,8 +101,8 @@ jobs:
           image=ghcr.io/lasnet/lastest
           revision_tag="$image:sha-$GITHUB_SHA"
           printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker tag localhost:5000/lastest:ci "$revision_tag"
-          docker tag localhost:5000/lastest:ci "$image:dev"
+          docker tag lastest:ci "$revision_tag"
+          docker tag lastest:ci "$image:dev"
           docker push "$revision_tag"
           docker push "$image:dev"
           digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$revision_tag" | awk -v prefix="$image@" 'index($0, prefix)==1 {print; exit}')"

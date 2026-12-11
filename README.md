@@ -45,4 +45,4 @@ cargo test --locked --all-targets --all-features
 cargo build --locked --release
 ```
 
-Для сквозной проверки Docker используйте `./scripts/e2e.sh` с `LASTEST_IMAGE`, указывающим на digest образа. Инструкции для работы с кодом находятся в [AGENTS.md](AGENTS.md).
+Для сквозной проверки Docker используйте `./scripts/e2e.sh` с `LASTEST_IMAGE`, указывающим на digest образа или локальный image ID. Инструкции для работы с кодом находятся в [AGENTS.md](AGENTS.md).

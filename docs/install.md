@@ -114,7 +114,7 @@ LASTEST_IMAGE=lastest:local docker compose up -d --no-build --pull never
 
 Для сборки с нуля добавьте `--pull --no-cache` к `docker build`. Если нужна чистая база, команда `docker compose down -v` удаляет том LasTest с аккаунтами, проектами и результатами. После запуска на пустом томе снова получите код из раздела «Запуск и первый вход».
 
-Для сквозной проверки запуска используйте `./scripts/e2e.sh` с `LASTEST_IMAGE` по digest. Скрипт создаёт собственные контейнеры, сеть и том и выполняет тестовую задачу.
+Для сквозной проверки запуска используйте `./scripts/e2e.sh` с `LASTEST_IMAGE` по digest или локальному image ID. Скрипт создаёт собственные контейнеры, сеть и том и выполняет тестовую задачу.
 
 Стандартный host endpoint Censys Platform v3:
 `https://api.platform.censys.io/v3/global/asset/host/{ip}`.

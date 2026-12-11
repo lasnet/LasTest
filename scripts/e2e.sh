@@ -4,11 +4,11 @@
 set -euo pipefail
 
 if [[ -z "${LASTEST_IMAGE:-}" ]]; then
-  echo "LASTEST_IMAGE must reference a published image by digest" >&2
+  echo "LASTEST_IMAGE must reference a published image by digest or a local image ID" >&2
   exit 2
 fi
-if [[ "$LASTEST_IMAGE" != *"@sha256:"* ]]; then
-  echo "LASTEST_IMAGE must use an immutable @sha256 digest, not a tag" >&2
+if [[ "$LASTEST_IMAGE" != *"@sha256:"* && "$LASTEST_IMAGE" != sha256:* ]]; then
+  echo "LASTEST_IMAGE must use an immutable @sha256 digest or local image ID, not a tag" >&2
   exit 2
 fi
 
