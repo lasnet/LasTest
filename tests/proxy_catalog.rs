@@ -6,7 +6,7 @@ use lastest::db::Db;
 use lastest::net::socks::SocksProtocol;
 use rusqlite::{params, Connection};
 use serde_json::json;
-use support::{call, TestEnv};
+use support::{call, save_combined_proxies, scope_rules, TestEnv};
 
 const CATALOG: &str = "/api/admin/proxies/lists";
 const UPLOAD: &str = "/api/admin/proxies/upload";
@@ -23,6 +23,120 @@ fn alive(port: u16) -> AliveProxyResult {
         negative_check_note: String::new(),
         checked_at: "2026-12-10T12:00:00Z".to_string(),
     }
+}
+
+#[tokio::test]
+async fn combined_socks_results_are_available_to_scan_submission_without_exposing_addresses() {
+    let env = TestEnv::new();
+    let cookie = env.login_web().await;
+    let headers = [
+        ("Host", "localhost"),
+        ("Origin", "http://localhost"),
+        ("Cookie", &cookie),
+    ];
+    let (project, _) = env.project_with_scope(
+        "combined-scan",
+        scope_rules(&[("ip", "203.0.113.10")]),
+        true,
+    );
+    let jobs = format!("/api/projects/{}/jobs", project.id);
+    let body = json!({
+        "task_type": "tcp.connect",
+        "params": {"ips": ["203.0.113.10"], "ports": [443], "use_combined_proxies": true}
+    });
+    let missing = call(&env.app, Method::POST, &jobs, Some(body.clone()), &headers).await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST, "{}", missing.text);
+    assert_eq!(missing.body["error"]["code"], "invalid_params");
+
+    save_combined_proxies(
+        &env,
+        &[(SocksProtocol::Socks5, 1080), (SocksProtocol::Socks5, 1081)],
+    );
+    let availability = call(
+        &env.app,
+        Method::GET,
+        "/api/proxies/availability",
+        None,
+        &headers,
+    )
+    .await;
+    assert_eq!(availability.status, StatusCode::OK, "{}", availability.text);
+    assert_eq!(availability.body["working_count"], 2);
+    assert_eq!(availability.body["proxy_attempts"], 3);
+    assert_eq!(availability.body["proxy_confirmations"], 2);
+    assert_eq!(availability.body["proxy_attempts_max"], 10);
+    assert_eq!(availability.body["proxychains_configured"], false);
+    assert_eq!(availability.body["lists"].as_array().unwrap().len(), 1);
+    assert_eq!(availability.body["lists"][0]["working_count"], 2);
+    assert!(!availability.text.contains("127.0.0.1"));
+    assert!(!availability.text.contains("1080"));
+
+    let accepted = call(&env.app, Method::POST, &jobs, Some(body), &headers).await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.text);
+
+    let missing_list = call(
+        &env.app,
+        Method::POST,
+        &jobs,
+        Some(json!({
+            "task_type": "tcp.connect",
+            "params": {
+                "ips": ["203.0.113.10"],
+                "ports": [443],
+                "proxy_list_id": "pxl_missing"
+            }
+        })),
+        &headers,
+    )
+    .await;
+    assert_eq!(
+        missing_list.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        missing_list.text
+    );
+
+    let bad_confirmations = call(
+        &env.app,
+        Method::POST,
+        &jobs,
+        Some(json!({
+            "task_type": "tcp.connect",
+            "params": {
+                "ips": ["203.0.113.10"],
+                "ports": [443],
+                "use_combined_proxies": true,
+                "proxy_attempts": 2,
+                "proxy_confirmations": 3
+            }
+        })),
+        &headers,
+    )
+    .await;
+    assert_eq!(
+        bad_confirmations.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_confirmations.text
+    );
+
+    let mixed = call(
+        &env.app,
+        Method::POST,
+        &jobs,
+        Some(json!({
+            "task_type": "tcp.connect",
+            "params": {
+                "ips": ["203.0.113.10"],
+                "ports": [443],
+                "use_combined_proxies": true,
+                "proxy_profile": "legacy"
+            }
+        })),
+        &headers,
+    )
+    .await;
+    assert_eq!(mixed.status, StatusCode::BAD_REQUEST, "{}", mixed.text);
 }
 
 #[tokio::test]

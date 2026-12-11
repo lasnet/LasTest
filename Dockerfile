@@ -24,6 +24,20 @@ RUN set -eu; \
     printf '%s  /tmp/dnsx.zip\n' "$checksum" | sha256sum -c -; \
     mkdir /dnsx; unzip -j /tmp/dnsx.zip dnsx LICENSE.md -d /dnsx; chmod 755 /dnsx/dnsx
 
+# gau 2.2.4 for passive archive collection.
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS gau
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) arch=amd64; checksum=10e2e248c37cafb0be3f6d2931125296b95cd4186066d596d47fa417237529a9 ;; \
+      arm64) arch=arm64; checksum=c194992df360d3a24e021c6dc5a5a0576cfd769be1d19cccb29adc1d3759637d ;; \
+      *) exit 1 ;; \
+    esac; \
+    curl --fail --location --retry 3 "https://github.com/lc/gau/releases/download/v2.2.4/gau_2.2.4_linux_${arch}.tar.gz" -o /tmp/gau.tar.gz; \
+    printf '%s  /tmp/gau.tar.gz\n' "$checksum" | sha256sum -c -; \
+    mkdir /out; tar -xzf /tmp/gau.tar.gz -C /out gau LICENSE; chmod 755 /out/gau
+
 # WhatWeb 0.6.4. The plugin loader requires both directories, even when my-plugins is empty.
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS whatweb
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -47,7 +61,7 @@ RUN cargo build --locked --release
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ruby ruby-addressable \
+    && apt-get install -y --no-install-recommends ca-certificates ruby ruby-addressable nmap proxychains4 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 lastest \
     && useradd --uid 10001 --gid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin lastest \
@@ -59,6 +73,8 @@ COPY --from=dnsx /dnsx/LICENSE.md /usr/share/licenses/dnsx/LICENSE.md
 COPY src/tasks/wordlists/ /usr/share/licenses/dns-wordlist/
 COPY --from=subfinder /out/subfinder /usr/local/bin/subfinder
 COPY --from=subfinder /out/LICENSE.md /usr/share/licenses/subfinder/LICENSE.md
+COPY --from=gau /out/gau /usr/local/bin/gau
+COPY --from=gau /out/LICENSE /usr/share/licenses/gau/LICENSE
 COPY --from=whatweb /out/ /opt/whatweb/
 COPY --from=whatweb /tmp/whatweb.tar.gz /usr/share/licenses/whatweb/source.tar.gz
 ENV LASTEST_DATA_DIR=/data \
@@ -66,6 +82,9 @@ ENV LASTEST_DATA_DIR=/data \
     LASTEST_LOG_LEVEL=info \
     LASTEST_SUBFINDER_PATH=/usr/local/bin/subfinder \
     LASTEST_DNSX_PATH=/usr/local/bin/dnsx \
+    LASTEST_GAU_PATH=/usr/local/bin/gau \
+    LASTEST_NMAP_PATH=/usr/bin/nmap \
+    LASTEST_PROXYCHAINS_PATH=/usr/bin/proxychains4 \
     LASTEST_WHATWEB_PATH=/opt/whatweb/whatweb
 USER 10001:10001
 EXPOSE 8080

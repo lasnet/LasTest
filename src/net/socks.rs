@@ -15,6 +15,15 @@ pub enum SocksProtocol {
     Socks5,
 }
 
+impl SocksProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks4 => "socks4",
+            Self::Socks5 => "socks5",
+        }
+    }
+}
+
 pub(crate) enum SocksProbeTarget {
     V4(SocketAddrV4),
     V5(SocketAddr),
@@ -133,6 +142,69 @@ async fn drain_bind_address(stream: &mut TcpStream, atyp: u8) -> Result<()> {
     Ok(())
 }
 
+/// Result of a scan-time CONNECT through a combined SOCKS proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyConnectOutcome {
+    Open,
+    /// The proxy explicitly reported that the destination refused the connection.
+    Refused,
+    /// The proxy failed, timed out, or cannot report a definitive target state.
+    Failed(String),
+}
+
+async fn socks5_negotiate(
+    stream: &mut TcpStream,
+    username: Option<&str>,
+    password: Option<&str>,
+    target: IpAddr,
+    target_port: u16,
+) -> Result<u8> {
+    let has_auth = username.is_some() || password.is_some();
+    if has_auth {
+        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    }
+    let mut choice = [0u8; 2];
+    stream.read_exact(&mut choice).await?;
+    if choice[0] != 0x05 {
+        anyhow::bail!("proxy did not speak SOCKS5");
+    }
+    match choice[1] {
+        0x00 => {}
+        0x02 => {
+            let username = username.unwrap_or("");
+            let password = password.unwrap_or("");
+            if username.len() > 255 || password.len() > 255 {
+                anyhow::bail!("SOCKS5 credentials are too long");
+            }
+            let mut auth = vec![0x01, username.len() as u8];
+            auth.extend_from_slice(username.as_bytes());
+            auth.push(password.len() as u8);
+            auth.extend_from_slice(password.as_bytes());
+            stream.write_all(&auth).await?;
+            let mut reply = [0u8; 2];
+            stream.read_exact(&mut reply).await?;
+            if reply[1] != 0x00 {
+                anyhow::bail!("SOCKS5 authentication failed");
+            }
+        }
+        0xff => anyhow::bail!("proxy rejected authentication methods"),
+        other => anyhow::bail!("unsupported SOCKS5 auth method: {other}"),
+    }
+    let request = build_connect_request(&Socks5Target::Ip(target), target_port)?;
+    stream.write_all(&request).await?;
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await?;
+    if head[0] != 0x05 {
+        anyhow::bail!("proxy did not speak SOCKS5");
+    }
+    if head[1] == 0x00 {
+        drain_bind_address(stream, head[3]).await?;
+    }
+    Ok(head[1])
+}
+
 pub async fn connect_via_socks5(
     profile: &Socks5Profile,
     target: IpAddr,
@@ -141,53 +213,99 @@ pub async fn connect_via_socks5(
 ) -> Result<TcpStream> {
     let exchange = async {
         let mut stream = TcpStream::connect((profile.host.as_str(), profile.port)).await?;
-        let has_auth = profile.username.is_some() || profile.password.is_some();
-        if has_auth {
-            stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
-        } else {
-            stream.write_all(&[0x05, 0x01, 0x00]).await?;
+        let code = socks5_negotiate(
+            &mut stream,
+            profile.username.as_deref(),
+            profile.password.as_deref(),
+            target,
+            target_port,
+        )
+        .await?;
+        if code != 0x00 {
+            anyhow::bail!("SOCKS5 connect failed with code {code}");
         }
-        let mut choice = [0u8; 2];
-        stream.read_exact(&mut choice).await?;
-        if choice[0] != 0x05 {
-            anyhow::bail!("proxy did not speak SOCKS5");
-        }
-        match choice[1] {
-            0x00 => {}
-            0x02 => {
-                let username = profile.username.as_deref().unwrap_or("");
-                let password = profile.password.as_deref().unwrap_or("");
-                if username.len() > 255 || password.len() > 255 {
-                    anyhow::bail!("SOCKS5 credentials are too long");
-                }
-                let mut auth = vec![0x01, username.len() as u8];
-                auth.extend_from_slice(username.as_bytes());
-                auth.push(password.len() as u8);
-                auth.extend_from_slice(password.as_bytes());
-                stream.write_all(&auth).await?;
-                let mut reply = [0u8; 2];
-                stream.read_exact(&mut reply).await?;
-                if reply[1] != 0x00 {
-                    anyhow::bail!("SOCKS5 authentication failed");
-                }
-            }
-            0xff => anyhow::bail!("proxy rejected authentication methods"),
-            other => anyhow::bail!("unsupported SOCKS5 auth method: {other}"),
-        }
-        let request = build_connect_request(&Socks5Target::Ip(target), target_port)?;
-        stream.write_all(&request).await?;
-        let mut head = [0u8; 4];
-        stream.read_exact(&mut head).await?;
-        if head[0] != 0x05 || head[1] != 0x00 {
-            anyhow::bail!("SOCKS5 connect failed with code {}", head[1]);
-        }
-        drain_bind_address(&mut stream, head[3]).await?;
         Ok(stream)
     };
     tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| anyhow::anyhow!("SOCKS5 connection timed out"))?
         .with_context(|| format!("SOCKS5 proxy '{}' failed", profile.name))
+}
+
+/// One scan-time SOCKS4/5 CONNECT with no authentication. The returned value
+/// distinguishes a destination refusal from a proxy failure so callers never
+/// turn a dead proxy into a closed port.
+pub async fn probe_via_proxy(
+    protocol: SocksProtocol,
+    proxy_addr: SocketAddr,
+    target: IpAddr,
+    target_port: u16,
+    timeout: Duration,
+) -> ProxyConnectOutcome {
+    let exchange = async {
+        match protocol {
+            SocksProtocol::Socks5 => {
+                let mut stream = match TcpStream::connect(proxy_addr).await {
+                    Ok(stream) => stream,
+                    Err(error) => return ProxyConnectOutcome::Failed(error.to_string()),
+                };
+                match socks5_negotiate(&mut stream, None, None, target, target_port).await {
+                    Ok(0x00) => ProxyConnectOutcome::Open,
+                    Ok(0x05) => ProxyConnectOutcome::Refused,
+                    Ok(code) => ProxyConnectOutcome::Failed(socks5_reply_text(code)),
+                    Err(error) => ProxyConnectOutcome::Failed(error.to_string()),
+                }
+            }
+            SocksProtocol::Socks4 => {
+                let IpAddr::V4(v4) = target else {
+                    return ProxyConnectOutcome::Failed(
+                        "SOCKS4 requires an IPv4 destination".to_string(),
+                    );
+                };
+                let mut request = [0u8; 9];
+                request[..2].copy_from_slice(&[0x04, 0x01]);
+                request[2..4].copy_from_slice(&target_port.to_be_bytes());
+                request[4..8].copy_from_slice(&v4.octets());
+                let mut stream = match TcpStream::connect(proxy_addr).await {
+                    Ok(stream) => stream,
+                    Err(error) => return ProxyConnectOutcome::Failed(error.to_string()),
+                };
+                if let Err(error) = stream.write_all(&request).await {
+                    return ProxyConnectOutcome::Failed(error.to_string());
+                }
+                let mut reply = [0u8; 8];
+                if let Err(error) = stream.read_exact(&mut reply).await {
+                    return ProxyConnectOutcome::Failed(error.to_string());
+                }
+                if reply[0] != 0x00 {
+                    return ProxyConnectOutcome::Failed(
+                        "invalid SOCKS4 version in CONNECT reply".to_string(),
+                    );
+                }
+                match reply[1] {
+                    0x5a => ProxyConnectOutcome::Open,
+                    0x5b => {
+                        ProxyConnectOutcome::Failed("SOCKS4 request rejected or failed".to_string())
+                    }
+                    0x5c => ProxyConnectOutcome::Failed(
+                        "SOCKS4 proxy could not reach identd".to_string(),
+                    ),
+                    0x5d => ProxyConnectOutcome::Failed("SOCKS4 user ID mismatch".to_string()),
+                    other => {
+                        ProxyConnectOutcome::Failed(format!("unknown SOCKS4 reply code {other}"))
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .unwrap_or_else(|_| {
+            ProxyConnectOutcome::Failed(format!(
+                "SOCKS connect timed out after {} seconds",
+                timeout.as_secs()
+            ))
+        })
 }
 
 /// Probe a no-auth SOCKS5 proxy by connecting to `target:target_port` and

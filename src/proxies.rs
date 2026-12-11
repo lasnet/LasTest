@@ -236,7 +236,7 @@ enum ProbeOutcome {
     Failed(FailedProxyResult),
 }
 
-async fn resolve_permitted_addr(
+pub(crate) async fn resolve_permitted_addr(
     host: &str,
     port: u16,
     dns: &DnsClient,

@@ -40,7 +40,12 @@ const PROVIDERS: &[Provider] = &[
     Provider {
         id: "virustotal",
         label: "VirusTotal",
-        applications: &["Subfinder"],
+        applications: &["Subfinder", "Web Crawling (Premium API)"],
+    },
+    Provider {
+        id: "urlscan",
+        label: "urlscan.io",
+        applications: &["Web Crawling"],
     },
 ];
 
@@ -86,7 +91,10 @@ pub(crate) fn subfinder_keys(
     config: &Config,
 ) -> Result<BTreeMap<&'static str, Vec<String>>> {
     let mut keys = BTreeMap::new();
-    for provider in PROVIDERS {
+    for provider in PROVIDERS
+        .iter()
+        .filter(|provider| provider.applications.contains(&"Subfinder"))
+    {
         let value = read_key(db, config, provider.id)?.or_else(|| match provider.id {
             "censys" => config.censys_pat.clone(),
             "certspotter" => config.certspotter_token.clone(),

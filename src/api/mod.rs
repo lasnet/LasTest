@@ -319,6 +319,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/audit", get(admin::audit))
         .route("/api/admin/proxies", get(proxies::status))
         .route("/api/admin/proxies/lists", get(proxies::lists))
+        .route("/api/proxies/availability", get(proxies::availability))
         .route(
             "/api/admin/proxies/lists/{id}",
             axum::routing::delete(proxies::delete_list),

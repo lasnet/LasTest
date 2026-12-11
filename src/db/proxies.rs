@@ -138,6 +138,7 @@ pub struct ProxyCatalog {
     pub config: ProxyCheckConfig,
 }
 
+#[derive(Debug)]
 pub enum SaveProxyListError {
     CheckRunning,
     LimitReached,
@@ -433,6 +434,44 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(DeleteProxyListOutcome::Deleted)
+    }
+
+    pub fn proxy_list_by_id(&self, list_id: &str) -> Result<Option<StoredProxyList>> {
+        find_proxy_list(&self.connect()?, Some(list_id))
+    }
+
+    /// Live proxies from the latest completed check of one saved list. Returns
+    /// `None` when the list does not exist and an empty list when it was never
+    /// checked successfully.
+    pub fn proxy_results_for_list(&self, list_id: &str) -> Result<Option<Vec<AliveProxyResult>>> {
+        let conn = self.connect()?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM socks_proxy_lists WHERE list_id = ?1)",
+            params![list_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let completed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM socks_proxy_checks
+             WHERE list_id = ?1 AND status = 'completed')",
+            params![list_id],
+            |row| row.get(0),
+        )?;
+        if !completed {
+            return Ok(Some(Vec::new()));
+        }
+        let mut stmt = conn.prepare(
+            "SELECT result FROM socks_proxy_live_entries
+             WHERE list_id = ?1
+             ORDER BY result ->> 'latency_ms', host, port, protocol",
+        )?;
+        let rows = stmt.query_map(params![list_id], |row| row.get::<_, String>(0))?;
+        let results = rows
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(results))
     }
 
     pub fn combined_proxy_results(&self) -> Result<Option<Vec<AliveProxyResult>>> {

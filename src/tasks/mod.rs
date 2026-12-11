@@ -1,5 +1,7 @@
 //! Typed task registry and bounded task implementations.
 
+mod archive_api;
+mod archive_tools;
 pub mod asset_classify;
 pub mod asset_enrich;
 pub mod asset_input;
@@ -14,6 +16,7 @@ pub mod nmap;
 pub mod passive;
 pub mod provider;
 pub mod providers;
+pub(crate) mod proxy_scan;
 pub mod registry;
 pub mod subfinder;
 pub mod tech_catalog;
@@ -614,9 +617,17 @@ pub fn validate_submission(
         }
         "urls.passive" => {
             ensure_keys(params, &["domains", "sources", "limit"])?;
+            let sources = passive::url_sources(config);
             for source in string_list(params, "sources")? {
-                if !matches!(source.as_str(), "wayback" | "commoncrawl") {
-                    anyhow::bail!("unsupported URL source: {source}");
+                anyhow::ensure!(
+                    sources.contains(&source.as_str()),
+                    "unsupported or unavailable URL source: {source}"
+                );
+                if source == "virustotal" {
+                    anyhow::ensure!(
+                        db.provider_key_suffixes()?.contains_key("virustotal"),
+                        "configure a VirusTotal Premium API key in Settings → API"
+                    );
                 }
             }
             if let Some(limit) = params.get("limit") {
@@ -644,7 +655,18 @@ pub fn validate_submission(
             }
         }
         "tcp.connect" => {
-            ensure_keys(params, &["ips", "ports", "proxy_profile"])?;
+            ensure_keys(
+                params,
+                &[
+                    "ips",
+                    "ports",
+                    "proxy_profile",
+                    "use_combined_proxies",
+                    "proxy_list_id",
+                    "proxy_attempts",
+                    "proxy_confirmations",
+                ],
+            )?;
             let ips = string_list(params, "ips")?;
             if ips.is_empty() || ips.len() > 256 {
                 anyhow::bail!("tcp.connect requires 1-256 explicit IP addresses");
@@ -663,9 +685,20 @@ pub fn validate_submission(
                     anyhow::bail!("unknown SOCKS5 proxy profile: {profile}");
                 }
             }
+            validate_proxy_source(params, db)?;
         }
         "nmap.profile" => {
-            ensure_keys(params, &["ips", "ports"])?;
+            ensure_keys(
+                params,
+                &[
+                    "ips",
+                    "ports",
+                    "use_combined_proxies",
+                    "proxy_list_id",
+                    "proxy_attempts",
+                    "proxy_confirmations",
+                ],
+            )?;
             if !registry::nmap_available(config) {
                 anyhow::bail!(
                     "nmap.profile is unavailable: Nmap is not installed or not configured"
@@ -679,6 +712,13 @@ pub fn validate_submission(
                 canonical_ip(&ip)?;
             }
             validate_ports(params)?;
+            let source = validate_proxy_source(params, db)?;
+            if source.is_some() {
+                anyhow::ensure!(
+                    config.proxychains_available(),
+                    "Nmap through SOCKS requires proxychains_path / LASTEST_PROXYCHAINS_PATH on the worker"
+                );
+            }
         }
         "web.checks" => {
             ensure_keys(params, &["targets", "cookie_names"])?;
@@ -686,6 +726,82 @@ pub fn validate_submission(
         other => anyhow::bail!("unsupported task type: {other}"),
     }
     Ok(())
+}
+
+fn validate_proxy_source(
+    params: &Value,
+    db: &Db,
+) -> Result<Option<crate::tasks::proxy_scan::ProxySource>> {
+    let use_combined = match params.get("use_combined_proxies") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .context("use_combined_proxies must be a boolean")?,
+    };
+    let list_id = match params.get("proxy_list_id") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .context("proxy_list_id must be a string")?
+                .to_string(),
+        ),
+    };
+    let attempts = optional_u8(params, "proxy_attempts")?;
+    let confirmations = optional_u8(params, "proxy_confirmations")?;
+    let (source, _, _) = crate::tasks::proxy_scan::parse_config(
+        use_combined,
+        list_id.as_deref(),
+        attempts,
+        confirmations,
+    )?;
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        !params
+            .get("proxy_profile")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty()),
+        "a SOCKS source cannot be combined with proxy_profile"
+    );
+    match &source {
+        crate::tasks::proxy_scan::ProxySource::Combined => {
+            let combined = db.combined_proxy_results()?.context(
+                "Complete a SOCKS check in Administration → SOCKS before scanning through proxies",
+            )?;
+            anyhow::ensure!(
+                !combined.is_empty(),
+                "The combined SOCKS result is empty. Run a check in Administration → SOCKS first."
+            );
+        }
+        crate::tasks::proxy_scan::ProxySource::List(id) => {
+            let list = db
+                .proxy_list_by_id(id)?
+                .context("The selected SOCKS list no longer exists")?;
+            let results = db.proxy_results_for_list(id)?.unwrap_or_default();
+            anyhow::ensure!(
+                !results.is_empty(),
+                "The selected SOCKS list '{}' has no completed check with working proxies. Run a check first.",
+                list.filename
+            );
+        }
+    }
+    Ok(Some(source))
+}
+
+fn optional_u8(params: &Value, key: &str) -> Result<Option<u8>> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let value = value
+                .as_u64()
+                .with_context(|| format!("{key} must be an integer"))?;
+            u8::try_from(value)
+                .map(Some)
+                .map_err(|_| anyhow::anyhow!("{key} is out of range"))
+        }
+    }
 }
 
 fn validate_ports(params: &Value) -> Result<()> {

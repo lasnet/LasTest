@@ -39,6 +39,7 @@
     audit: null,
     settingsProviders: null,
     proxies: null,
+    proxyAvailability: null,
     proxyStatusError: "",
     proxyAction: "",
     proxyDeleteList: null,
@@ -194,7 +195,7 @@
   }
 
   const resources = new Map();
-  const projectResources = ["dashboard", "scope", "jobs", "assets", "asset-urls", "candidates", "target-catalog"];
+  const projectResources = ["dashboard", "scope", "jobs", "assets", "asset-urls", "candidates", "target-catalog", "proxy-availability"];
   const dataMaxAge = 30_000;
 
   function invalidateResources(...names) {
@@ -428,6 +429,7 @@
     selectedModules.clear();
     scanParams.clear();
     state.discoveryHttpEnrichment = false;
+    state.proxyAvailability = null;
     targetSelections.clear();
     settingsTargetIds = new Set();
     clearTargetPicker();
@@ -2279,7 +2281,7 @@
     { id: "crawling", title: "Web Crawling", family: "recon", mode: "Active Recon", tone: "orange",
       tasks: ["urls.passive", "http.crawl", "paths.discover"],
       description: "Collect historical URLs from public archives and discover pages on approved hosts. Normalize URLs excludes static files, removes tracking parameters and fragments, and merges duplicates.",
-      planned: "gau, waybackurls and Katana, including a future JavaScript-rendering option." },
+      planned: "Katana and JavaScript rendering." },
     { id: "http", title: "HTTP Probing", family: "recon", mode: "Active Recon", tone: "blue",
       tasks: ["http.probe"],
       description: "Check approved domains or URLs for HTTP reachability, status codes, response headers and technology hints. Requests and redirects follow the current scope and network policy.",
@@ -2312,6 +2314,8 @@
   let targetPickerTimer;
   let targetPickerOffset = 0;
   let settingsModule = null;
+  let settingsUseProxies = false;
+  let settingsProxySource = "combined";
 
   function moduleTasks(module) {
     return module.tasks.map((name) => state.taskTypes.find((task) => task.name === name)).filter(Boolean);
@@ -2390,6 +2394,7 @@
     record_types: "DNS record types", wordlist: "Wordlist", concurrency: "Parallel lookups", rate_limit: "DNS requests per second", resolver: "DNS resolver", words: "Wordlist", mode: "Scan mode", seeds: "Starting URLs",
     base_urls: "Base URLs", ports: "TCP ports", max_pages: "Maximum pages",
     max_depth: "Maximum depth", proxy_profile: "SOCKS5 profile", cookie_names: "Session cookie names", limit: "Maximum URLs",
+    proxy_attempts: "Proxy attempts", proxy_confirmations: "Confirmations required",
   };
 
   const scanTargetFields = new Set(["domains", "domain", "targets", "ips", "seeds", "base_urls"]);
@@ -2474,7 +2479,9 @@
     return scanTargetFields.has(key) || (task.name === "http.probe" && key === "mode") || (task.name === "subdomains.subfinder" && ["sources", "resolve"].includes(key))
       || (task.name === "subdomains.discover" && key === "providers")
       || (task.name === "reverse.ip" && ["providers", "use_configured_censys"].includes(key))
-      || (task.name === "dns.wordlist" && key === "words");
+      || (task.name === "dns.wordlist" && key === "words")
+      || ((task.name === "tcp.connect" || task.name === "nmap.profile") && ["use_combined_proxies", "proxy_list_id"].includes(key))
+      || (task.name === "tcp.connect" && key === "proxy_profile");
   }
 
   function defaultScanParams(task) {
@@ -2502,6 +2509,41 @@
       targetSelections.set(module.id, new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []));
     }
     return targetSelections.get(module.id);
+  }
+
+  function proxyScanKey(module) {
+    return `lastest.proxies.${state.projectId}.${module.id}`;
+  }
+
+  function proxySourceKey(module) {
+    return `lastest.proxies.source.${state.projectId}.${module.id}`;
+  }
+
+  function savedProxyScan(module) {
+    try { return localStorage.getItem(proxyScanKey(module)) === "1"; } catch (_) { return false; }
+  }
+
+  function rememberProxyScan(module, enabled) {
+    try { localStorage.setItem(proxyScanKey(module), enabled ? "1" : "0"); } catch (_) {}
+  }
+
+  function savedProxySource(module) {
+    try {
+      const source = localStorage.getItem(proxySourceKey(module));
+      if (source) return source;
+      if (localStorage.getItem(proxyScanKey(module)) === "1") return "combined";
+    } catch (_) {}
+    return "combined";
+  }
+
+  function rememberProxySource(module, source) {
+    try { localStorage.setItem(proxySourceKey(module), source || "combined"); } catch (_) {}
+  }
+
+  function loadProxyAvailability(force = false) {
+    return loadResource("proxy-availability", "/api/proxies/availability", (value) => {
+      state.proxyAvailability = value;
+    }, { force });
   }
 
   async function targetCatalog() {
@@ -2648,11 +2690,120 @@
   $("#asset-target-next").addEventListener("click", () => { targetPickerOffset += 50; renderTargetPicker(); });
   $("#asset-readiness-cancel").addEventListener("click", () => $("#asset-readiness-dialog").close());
 
+  function proxySourceOptionLabel(availability, source) {
+    if (source === "combined") {
+      return `Combined results (${countLabel.format(availability?.working_count || 0)} working)`;
+    }
+    const list = (availability?.lists || []).find((item) => item.id === source);
+    return list ? `${list.filename} (${countLabel.format(list.working_count || 0)} working)` : "Saved list (not available)";
+  }
+
+  function fillProxySourceOptions(select) {
+    if (!select) return;
+    const availability = state.proxyAvailability;
+    const sources = [{ value: "combined", label: proxySourceOptionLabel(availability, "combined") }];
+    for (const list of availability?.lists || []) {
+      sources.push({ value: list.id, label: proxySourceOptionLabel(availability, list.id) });
+    }
+    const signature = JSON.stringify(sources);
+    if (select.dataset.signature !== signature) {
+      select.replaceChildren(...sources.map((source) => new Option(source.label, source.value)));
+      select.dataset.signature = signature;
+    }
+    if (!sources.some((source) => source.value === settingsProxySource)) settingsProxySource = "combined";
+    select.value = settingsProxySource;
+  }
+
+  function selectedProxyWorkingCount(availability, source) {
+    if (!availability) return 0;
+    if (source === "combined") return availability.working_count || 0;
+    const list = (availability.lists || []).find((item) => item.id === source);
+    return list?.working_count || 0;
+  }
+
+  function proxyScanHintText(module, checked) {
+    const availability = state.proxyAvailability;
+    if (!availability) return "Loading the SOCKS proxy sources…";
+    const count = selectedProxyWorkingCount(availability, settingsProxySource);
+    if (!count) {
+      return settingsProxySource === "combined"
+        ? "Combined results has no working proxies. Ask an administrator to run a check in Administration → SOCKS."
+        : "This saved list has no working proxies. Choose another source or ask an administrator to run a check.";
+    }
+    let text = settingsProxySource === "combined"
+      ? `Combined results: ${countLabel.format(count)} working ${count === 1 ? "proxy" : "proxies"}.`
+      : `${proxySourceOptionLabel(availability, settingsProxySource)}.`;
+    const checkedAt = settingsProxySource === "combined"
+      ? availability.checked_at
+      : (availability.lists || []).find((item) => item.id === settingsProxySource)?.last_checked_at;
+    if (checkedAt) text += ` Last checked ${displayTime(checkedAt)}.`;
+    text += " Proxy attempts and Confirmations required are configured in the task settings below. Uncheck to connect directly from the worker IP.";
+    if (checked && scanChoices.get(module.id)?.has("nmap.profile") && !availability.proxychains_configured) {
+      text += " Nmap through SOCKS requires proxychains_path on the worker; configure it or use tcp.connect only.";
+    }
+    return text;
+  }
+
+  function updateProxyParamFields() {
+    for (const key of ["proxy_attempts", "proxy_confirmations"]) {
+      for (const field of $$(`#scan-dialog-content .scan-setting-${key}`)) {
+        field.hidden = !settingsUseProxies;
+      }
+    }
+  }
+
+  function refreshProxyScanControl(module) {
+    const toggle = $("#scan-use-proxies");
+    if (!toggle) return;
+    const select = $("#scan-proxy-source");
+    const hint = $("#scan-use-proxies-hint");
+    fillProxySourceOptions(select);
+    const availability = state.proxyAvailability;
+    toggle.disabled = scanning || state.me?.role === "viewer" || !availability?.working_count;
+    if (select) {
+      select.hidden = !settingsUseProxies;
+      select.disabled = scanning || state.me?.role === "viewer" || !settingsUseProxies;
+    }
+    if (hint) hint.textContent = proxyScanHintText(module, toggle.checked);
+    updateProxyParamFields();
+  }
+
+  function proxyScanControl(module) {
+    const wrap = el("div", null, "scan-connection-settings");
+    const label = el("label", null, "checkbox");
+    const toggle = el("input");
+    toggle.type = "checkbox";
+    toggle.id = "scan-use-proxies";
+    toggle.checked = settingsUseProxies;
+    toggle.addEventListener("change", () => {
+      settingsUseProxies = toggle.checked;
+      refreshProxyScanControl(module);
+    });
+    append(label, toggle, el("span", "Scan through SOCKS proxies"));
+    const sourceField = el("div", null, "field scan-proxy-source");
+    const sourceLabel = el("label", "Proxy source");
+    sourceLabel.htmlFor = "scan-proxy-source";
+    const select = el("select");
+    select.id = "scan-proxy-source";
+    select.addEventListener("change", () => {
+      settingsProxySource = select.value;
+      refreshProxyScanControl(module);
+    });
+    append(sourceField, sourceLabel, select);
+    const hint = el("p", null, "muted field-hint");
+    hint.id = "scan-use-proxies-hint";
+    append(wrap, label, sourceField, hint);
+    fillProxySourceOptions(select);
+    return wrap;
+  }
+
   function openScanDialog(module, action) {
     const subdomainSettings = module.id === "subdomains" && action === "settings";
     $("#scan-module-dialog").classList.toggle("scan-subdomain-settings", subdomainSettings);
     settingsModule = action === "settings" ? module : null;
     settingsTargetIds = new Set(savedTargetIds(module));
+    settingsUseProxies = module.id === "ports" && action === "settings" ? savedProxyScan(module) : false;
+    settingsProxySource = module.id === "ports" && action === "settings" ? savedProxySource(module) : "combined";
     $("#scan-dialog-title").textContent = `${module.title} · ${action === "settings" ? "Settings" : "Information"}`;
     $("#scan-settings-error").textContent = "";
     const content = $("#scan-dialog-content");
@@ -2678,6 +2829,17 @@
         const label = el("label", null, "checkbox"); append(label, toggle, el("span", "Active HTTP enrichment"));
         content.appendChild(label);
         content.appendChild(el("p", "Disabled by default. Enable to send HTTP requests in addition to passive enrichment and DNS verification.", "muted field-hint"));
+      }
+      if (module.id === "ports" && action === "settings") {
+        content.appendChild(proxyScanControl(module));
+        refreshProxyScanControl(module);
+        loadProxyAvailability(true).then(() => {
+          if (settingsModule?.id !== module.id || !$("#scan-module-dialog").open) return;
+          refreshProxyScanControl(module);
+        }).catch((error) => {
+          const hint = $("#scan-use-proxies-hint");
+          if (hint && settingsModule?.id === module.id) hint.textContent = `Could not load SOCKS sources. ${error.message}`;
+        });
       }
       const tasks = moduleTasks(module);
       if (!tasks.length) content.appendChild(el("p", "No implemented tasks are available for this module yet.", "empty"));
@@ -2717,19 +2879,27 @@
             label.addEventListener("click", () => menu.querySelector("summary").focus());
             append(field, label, menu); fields.appendChild(field);
             continue;
-          } else if (task.name === "reverse.ip" && key === "sources") {
+          } else if (key === "sources" && ["reverse.ip", "urls.passive"].includes(task.name)) {
+            const archive = task.name === "urls.passive";
+            const labels = archive
+              ? { wayback: "Wayback CDX (built-in)", commoncrawl: "Common Crawl (built-in)", urlscan: "urlscan.io", virustotal: "VirusTotal (Premium API)", gau: "gau + urlscan.io", waybackurls: "waybackurls" }
+              : { ptr: "PTR", shodan_internetdb: "Shodan InternetDB" };
             const choices = el("fieldset", null, "source-choices");
             choices.appendChild(el("legend", "Sources"));
-            for (const value of property.items.enum.filter((source) => source !== "censys")) {
+            for (const value of property.items.enum.filter((source) => source in labels)) {
               const option = el("input");
               option.type = "checkbox"; option.dataset.scanParam = key; option.dataset.task = task.name; option.dataset.scanValue = value;
-              option.checked = params.sources?.includes(value) || false;
-              option.disabled = scanning || state.me?.role === "viewer" || !state.providers[value]?.available;
+              option.checked = (params.sources ?? property.default)?.includes(value) || false;
+              option.disabled = scanning || state.me?.role === "viewer" || (!archive && !state.providers[value]?.available);
               const label = el("label", null, "checkbox");
-              append(label, option, el("span", value === "ptr" ? "PTR" : "Shodan InternetDB"));
+              append(label, option, el("span", labels[value]));
               choices.appendChild(label);
             }
-            choices.appendChild(el("p", "Censys is used automatically when configured in Settings.", "muted field-hint"));
+            if (archive) {
+              choices.appendChild(el("p", "Add API keys in Settings → API. urlscan.io also works without a key. VirusTotal requires Premium API access.", "muted field-hint"));
+              const missing = ["gau", "waybackurls"].filter((source) => !property.items.enum.includes(source));
+              if (missing.length) choices.appendChild(el("p", `Install and configure to use: ${missing.join(", ")}.`, "muted field-hint"));
+            } else choices.appendChild(el("p", "Censys is used automatically when configured in Settings.", "muted field-hint"));
             fields.appendChild(choices);
             continue;
           } else if (property.enum) {
@@ -2780,6 +2950,8 @@
             concurrency: "Parallel names in one dnsx process.",
             rate_limit: "Maximum outgoing DNS requests per second for this wordlist. A and AAAA count separately.",
             resolver: "Dedicated uses the installation’s wordlist DNS server. System uses system DNS.",
+            proxy_attempts: "Distinct proxies tried per port or target when SOCKS is enabled.",
+            proxy_confirmations: "Successful proxies required before a port is reported open.",
           };
           if (help[key]) {
             const hint = el("p", help[key], "muted field-hint");
@@ -2799,6 +2971,7 @@
         content.appendChild(section);
       }
     }
+    updateProxyParamFields();
     $("#apply-scan-settings").disabled = scanning || state.me?.role === "viewer" || !moduleTasks(module).some((task) => task.available);
     $("#scan-module-dialog").showModal();
   }
@@ -2810,7 +2983,7 @@
       const schema = task.params_schema.properties[key];
       if (input.dataset.scanValue) {
         params[key] = $$("#scan-dialog-content [data-scan-value]").filter((node) => node.dataset.task === task.name && node.dataset.scanParam === key && node.checked).map((node) => node.dataset.scanValue);
-        if (!params[key].length && key === "sources") throw new Error("Select at least one Discovery source.");
+        if (!params[key].length && key === "sources") throw new Error(task.name === "urls.passive" ? "Select at least one URL source." : "Select at least one Discovery source.");
         continue;
       }
       if (schema.type === "boolean") { params[key] = input.checked; continue; }
@@ -2833,7 +3006,7 @@
 
   $("#close-scan-dialog").addEventListener("click", () => $("#scan-module-dialog").close());
   $("#cancel-scan-settings").addEventListener("click", () => $("#scan-module-dialog").close());
-  $("#scan-settings-form").addEventListener("submit", (event) => {
+  $("#scan-settings-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
       const choices = new Set();
@@ -2843,9 +3016,34 @@
         if (choice.checked) { choices.add(task.name); updates.set(task.name, readTaskParams(task)); }
       }
       if (!choices.size) throw new Error("Select at least one available task.");
+      for (const [, params] of updates) {
+        if (params.proxy_attempts !== undefined || params.proxy_confirmations !== undefined) {
+          const attempts = params.proxy_attempts ?? 3;
+          const confirmations = params.proxy_confirmations ?? 2;
+          if (confirmations > attempts) {
+            throw new Error("Confirmations required cannot exceed Proxy attempts.");
+          }
+        }
+      }
+      if (settingsModule.id === "ports" && settingsUseProxies) {
+        await loadProxyAvailability(true);
+        const count = selectedProxyWorkingCount(state.proxyAvailability, settingsProxySource);
+        if (!count) {
+          throw new Error(settingsProxySource === "combined"
+            ? "Combined results has no working proxies. Ask an administrator to run a check in Administration → SOCKS."
+            : "The selected SOCKS list has no working proxies. Choose another source or run a check first.");
+        }
+        if (choices.has("nmap.profile") && !state.proxyAvailability?.proxychains_configured) {
+          throw new Error("Nmap through SOCKS requires proxychains_path on the worker. Configure it or use tcp.connect only.");
+        }
+      }
       scanChoices.set(settingsModule.id, choices);
       for (const [name, params] of updates) scanParams.set(name, params);
       if (settingsModule.id === "assets") state.discoveryHttpEnrichment = $("#discovery-http-setting").checked;
+      if (settingsModule.id === "ports") {
+        rememberProxyScan(settingsModule, settingsUseProxies);
+        rememberProxySource(settingsModule, settingsProxySource);
+      }
       if (!["subdomains", "assets"].includes(settingsModule.id)) {
         targetSelections.set(settingsModule.id, new Set(settingsTargetIds));
         try { localStorage.setItem(`lastest.targets.${state.projectId}.${settingsModule.id}`, JSON.stringify([...settingsTargetIds])); } catch (_) {}
@@ -2871,6 +3069,25 @@
         $("#scan-error").textContent = "Add and approve DNS names in Scope before Subdomain Enumeration.";
         return;
       }
+      const portsModule = scanModules.find((module) => module.id === "ports");
+      const useProxies = selectedModules.has("ports") && savedProxyScan(portsModule);
+      const proxySource = useProxies ? savedProxySource(portsModule) : "combined";
+      if (useProxies) {
+        await loadProxyAvailability(true);
+        const count = selectedProxyWorkingCount(state.proxyAvailability, proxySource);
+        if (!count) {
+          openScanDialog(portsModule, "settings");
+          $("#scan-settings-error").textContent = proxySource === "combined"
+            ? "Combined results has no working proxies. Ask an administrator to run a check in Administration → SOCKS."
+            : "The selected SOCKS list has no working proxies. Choose another source or run a check first.";
+          return;
+        }
+        if (scanChoices.get("ports")?.has("nmap.profile") && !state.proxyAvailability?.proxychains_configured) {
+          openScanDialog(portsModule, "settings");
+          $("#scan-settings-error").textContent = "Nmap through SOCKS requires proxychains_path on the worker. Configure it or use tcp.connect only.";
+          return;
+        }
+      }
       const assetsById = new Map(catalog.items.map((row) => [row.id, row]));
       for (const module of scanModules.filter((item) => selectedModules.has(item.id))) {
         let assetIds;
@@ -2885,6 +3102,25 @@
         }
         for (const task of moduleTasks(module).filter((item) => item.available && scanChoices.get(module.id)?.has(item.name))) {
           const params = defaultScanParams(task);
+          if (module.id === "ports") {
+            delete params.proxy_profile;
+            delete params.use_combined_proxies;
+            delete params.proxy_list_id;
+            if (useProxies) {
+              const attempts = params.proxy_attempts ?? state.proxyAvailability?.proxy_attempts ?? 3;
+              const confirmations = params.proxy_confirmations ?? state.proxyAvailability?.proxy_confirmations ?? 2;
+              if (confirmations > attempts) {
+                openScanDialog(portsModule, "settings");
+                $("#scan-settings-error").textContent = "Confirmations required cannot exceed Proxy attempts.";
+                return;
+              }
+              if (proxySource === "combined") params.use_combined_proxies = true;
+              else params.proxy_list_id = proxySource;
+            } else {
+              delete params.proxy_attempts;
+              delete params.proxy_confirmations;
+            }
+          }
           const runs = task.name === "dns.wordlist" ? scopeScanDomains().map((domain) => ({ ...params, domain })) : [params];
           for (const run of runs) {
             if (module.id === "assets") {

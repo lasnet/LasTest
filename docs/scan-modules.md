@@ -43,10 +43,13 @@ Scans организован в Recon и Vulnerability Analysis. Круглый 
 
 Назначение — сбор URL, параметров запросов, скрытых страниц и файлов.
 
-- **gau** — известные URL из Wayback Machine, Common Crawl и AlienVault.
-- **waybackurls** — исторические URL из Wayback Machine.
-- **Katana** — обход ссылок, форм и endpoints, в перспективе с рендерингом JavaScript.
-- Сейчас доступны urls.passive (Wayback/CDX и Common Crawl), http.crawl (ограниченный HTML-обход) и paths.discover (словарь путей). Внешние gau/waybackurls/Katana и JS-рендеринг запланированы.
+- **Passive URL collection** (`urls.passive`) собирает URL из публичных архивов. В **Scans → Web Crawling → Settings** включите задачу и выберите источники. По умолчанию выбраны встроенные клиенты Wayback CDX и Common Crawl.
+- **gau 2.2.4** запрашивает Wayback, Common Crawl и AlienVault OTX. Включён в Docker-образ. При выборе `gau` LasTest также один раз запускает собственный сбор из urlscan.io. [Релиз gau](https://github.com/lc/gau/releases/tag/v2.2.4)
+- **urlscan.io** (`urlscan`) ищет URL в публичных результатах уже выполненных сканов. Ключ из **Settings → API** включает поиск с квотой аккаунта. Без ключа используется анонимный поиск. [Search API](https://docs.urlscan.io/apis/urlscan-openapi/search/searchdatasource)
+- **VirusTotal** (`virustotal`) добавляет URL из базы VirusTotal v3. Для запуска выберите этот источник и сохраните ключ с доступом к Premium API в **Settings → API**. [VirusTotal API](https://docs.virustotal.com/reference/domain-object-urls)
+- **waybackurls 0.1.0** запрашивает Wayback и Common Crawl. Появляется в списке после [подключения бинарника](install.md#пассивный-сбор-url). [Исходники релиза waybackurls](https://github.com/tomnomnom/waybackurls/blob/v0.1.0/main.go)
+- Внешние утилиты, urlscan.io и VirusTotal получают только выбранные DNS-имена. LasTest сохраняет найденные HTTP(S) URL этих же хостов с названием источника. Если один URL найден несколькими источниками, сохраняется первая запись.
+- `http.crawl` выполняет ограниченный HTML-обход, `paths.discover` ищет пути по словарю. Katana и JS-рендеринг запланированы.
 - **Normalize URLs** автоматически исключает статику по расширению пути, включая CSS, JS и карты исходников. В Assets попадают URL без фрагментов и известных параметров-трекеров, с отсортированными оставшимися параметрами. URL из пассивных источников и ссылки HTML-обхода дедуплицируются после нормализации.
 
 ## HTTP Probing
@@ -67,6 +70,8 @@ Scans организован в Recon и Vulnerability Analysis. Круглый 
 3. Определение ОС и дополнительной информации после обнаружения открытых портов.
 
 Сейчас доступны tcp.connect и отдельно установленный nmap.profile с фиксированным unprivileged service-профилем. IP берутся из выбранных Assets; связанные с DNS адреса повторно проверяются перед запуском. В настройках доступны наборы портов и ввод через запятую. OS detection и NSE запланированы.
+
+**SOCKS source.** В Port Scanning · Settings есть переключатель **Scan through SOCKS proxies** и выбор источника: Combined results или один сохранённый список из Administration → SOCKS. Выбор хранится для проекта и модуля; полный список прокси остаётся у администратора. Задача снимает снимок выбранного источника в начале выполнения. `tcp.connect` выполняет CONNECT через SOCKS4/5 нативно: на каждый адрес и порт выбираются разные прокси случайно; по умолчанию 3 попытки и 2 подтверждения, значения настраиваются в полях задачи в диапазоне 1–10 (подтверждений не больше попыток). Два успешных CONNECT подтверждают порт, один оставляет его кандидатом. Ошибка или таймаут прокси не превращается в «закрытый порт». `nmap.profile` в этом режиме запускается через proxychains по одной попытке на прокси и подтверждает порты голосами так же; SERVICE/VERSION detection отключён, потому что прокси не гарантирует корректную работу активных проб. Nmap и proxychains входят в Docker-образ; при native-установке нужны `nmap_path` и `proxychains_path`. Если proxychains не настроен, Nmap через SOCKS недоступен с явной причиной, без автоматического перехода на прямое подключение. Выключенный переключатель сохраняет прежнее прямое подключение.
 
 ## Network Vulnerability
 

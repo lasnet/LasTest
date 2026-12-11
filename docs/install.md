@@ -120,3 +120,42 @@ LASTEST_IMAGE=lastest:local docker compose up -d --no-build --pull never
 `https://api.platform.censys.io/v3/global/asset/host/{ip}`.
 Путь и Bearer PAT сверены с [официальным API Censys](https://docs.censys.com/reference/v3-globaldata-asset-host).
 Последнее слово `globaldata` в имени страницы документации не является частью URL API.
+
+## Пассивный сбор URL
+
+Docker-образ включает `gau` 2.2.4. Вне Docker задайте абсолютные пути к установленным исполняемым файлам через `gau_path` / `LASTEST_GAU_PATH` и `waybackurls_path` / `LASTEST_WAYBACKURLS_PATH` на API и worker. API использует те же пути, чтобы показать доступные источники в настройках. По умолчанию внешнему клиенту отводится 60 секунд на одно имя. Настройка `url_tools_timeout_seconds` / `LASTEST_URL_TOOLS_TIMEOUT_SECONDS` задаёт этот лимит.
+
+Релиз `waybackurls` 0.1.0 опубликован без указанной лицензии. Для Compose подключите установленный Linux-бинарник нужной архитектуры через override-файл и добавьте в `.env` строку `LASTEST_WAYBACKURLS_PATH=/usr/local/bin/waybackurls`. Бинарник должен быть исполняемым для пользователя контейнера (UID 10001). [Репозиторий waybackurls](https://github.com/tomnomnom/waybackurls/tree/v0.1.0)
+
+```yaml
+services:
+  api:
+    volumes:
+      - /absolute/host/path/waybackurls:/usr/local/bin/waybackurls:ro
+  worker:
+    volumes:
+      - /absolute/host/path/waybackurls:/usr/local/bin/waybackurls:ro
+```
+
+Без готового бинарника для своей архитектуры соберите его из закреплённого релиза с помощью `go install github.com/tomnomnom/waybackurls@v0.1.0` на подходящей Linux-машине. [Исходный релиз](https://github.com/tomnomnom/waybackurls/tree/v0.1.0)
+
+## Port Scanning через SOCKS
+
+В Port Scanning · Settings можно выбрать Combined results или один сохранённый
+список из Administration → SOCKS. `tcp.connect` подключается к SOCKS4/5 нативно и не
+требует внешних программ. Для `nmap.profile` через прокси нужен proxychains-ng; Nmap
+и `proxychains4` входят в Docker-образ, а стандартные пути уже заданы:
+
+```toml
+nmap_path = "/usr/bin/nmap"
+proxychains_path = "/usr/bin/proxychains4"
+```
+
+Для native-установки задайте те же абсолютные пути в TOML или через
+`LASTEST_NMAP_PATH` / `LASTEST_PROXYCHAINS_PATH` на API и worker. API читает пути,
+чтобы показать доступность режима в Port Scanning · Settings. Прокси-хосты
+проверяются по `NetworkPolicy`, как и при health-check; внутренние адреса прокси
+требуют `LASTEST_INTERNAL_RANGES`. Nmap через прокси выполняет только `-sT`
+discovery без определения версий служб. По умолчанию на порт или цель выбираются
+3 разных прокси и требуется 2 подтверждения; значения меняются в настройках задачи
+в диапазоне 1–10.

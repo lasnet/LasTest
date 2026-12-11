@@ -55,7 +55,7 @@ pub async fn dashboard(
         if observation.kind == "port" {
             match observation.data.get("state").and_then(Value::as_str) {
                 Some("open") => open_ports += 1,
-                Some("timeout") | Some("error") => candidate_ports += 1,
+                Some("timeout") | Some("error") | Some("candidate") => candidate_ports += 1,
                 _ => {}
             }
         }

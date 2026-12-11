@@ -590,3 +590,384 @@ async fn crawl_selected_ip_stays_on_selected_host() {
     assert_eq!(source.hits.load(Ordering::SeqCst), 1);
     assert_eq!(target.hits.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn external_archive_sources_publish_only_selected_host_urls() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut env = TestEnv::new();
+    let executable = |name, script| {
+        let path = env.temp.path().join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    env.config.gau_path = Some(executable(
+        "gau",
+        r#"#!/bin/sh
+set -eu
+test "$#" = 5
+test "$1" = --config
+test -f "$2"
+test "$3" = --providers
+test "$4" = wayback,commoncrawl,otx
+test "$5" = chosen.example.test
+printf '%s\n' https://other.example.test/other https://sub.chosen.example.test/child \
+  ftp://chosen.example.test/file https://user@chosen.example.test/private \
+  'https://chosen.example.test/styles.CSS?v=1' \
+  'https://chosen.example.test/gau?utm_source=archive&name=value#top' \
+  'https://chosen.example.test/gau?name=value#repeat' \
+  https://chosen.example.test/beyond-limit
+"#,
+    ));
+    env.config.waybackurls_path = Some(executable(
+        "waybackurls",
+        r#"#!/bin/sh
+set -eu
+test "$#" = 2
+test "$1" = -no-subs
+test "$2" = chosen.example.test
+printf '%s\n' 'https://chosen.example.test/app.js?v=1' https://chosen.example.test/wayback
+exit 7
+"#,
+    ));
+    let dns = spawn_dns_response_server(|host, kind| {
+        if host == "chosen.example.test" && kind == 1 {
+            (0, vec![vec![203, 0, 113, 6]])
+        } else {
+            (0, Vec::new())
+        }
+    })
+    .await;
+    env.config.dns_server = Some(dns.addr.to_string());
+    env.app = lastest::api::router(Arc::new(lastest::api::AppState::new(
+        env.config.clone(),
+        env.db.clone(),
+    )));
+
+    let urlscan = spawn_http_server(|request| {
+        assert!(request.starts_with("GET /search?"));
+        assert!(!request.to_ascii_lowercase().contains("api-key:"));
+        HttpResponse::new(200, r#"{"results":[]}"#)
+    })
+    .await;
+    env.config.urlscan_search_url = format!("http://{}/search", urlscan.addr);
+
+    let (project, _) = env.project_with_scope(
+        "archive-tools",
+        scope_rules(&[("tree", "example.test")]),
+        true,
+    );
+    for host in ["chosen.example.test", "other.example.test"] {
+        observe(
+            &env,
+            &project.id,
+            "host",
+            host,
+            json!({"addresses":["203.0.113.6"]}),
+        );
+    }
+    let rows = env.db.asset_input_catalog(&project.id).unwrap();
+    let asset_id = rows
+        .iter()
+        .find(|row| row["host"] == "chosen.example.test")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let cookie = env.login_web().await;
+    let headers = cookie_headers(&cookie);
+    let headers = as_pairs(&headers);
+
+    let catalog = call(&env.app, Method::GET, "/api/task-types", None, &headers).await;
+    let task = catalog.body["task_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["name"] == "urls.passive")
+        .unwrap();
+    let sources = &task["params_schema"]["properties"]["sources"];
+    assert_eq!(
+        sources["items"]["enum"],
+        json!([
+            "wayback",
+            "commoncrawl",
+            "urlscan",
+            "virustotal",
+            "gau",
+            "waybackurls"
+        ])
+    );
+    assert_eq!(sources["default"], json!(["wayback", "commoncrawl"]));
+
+    let queued = call(
+        &env.app,
+        Method::POST,
+        &format!("/api/projects/{}/jobs", project.id),
+        Some(json!({
+            "task_type":"urls.passive",
+            "asset_ids":[asset_id],
+            "params":{"sources":["gau","waybackurls"],"limit":1}
+        })),
+        &headers,
+    )
+    .await;
+    assert_eq!(queued.status, StatusCode::ACCEPTED, "{}", queued.text);
+    let job_id = queued.body["job"]["id"].as_str().unwrap();
+    let claim = env
+        .db
+        .claim_next_job("archive fixture", 30)
+        .unwrap()
+        .unwrap();
+    Worker::new(env.config.clone(), env.db.clone())
+        .run_claimed(
+            claim.job,
+            claim.attempt_id,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    let job = call(
+        &env.app,
+        Method::GET,
+        &format!("/api/jobs/{job_id}"),
+        None,
+        &headers,
+    )
+    .await;
+    assert_eq!(job.body["job"]["status"], "partial", "{}", job.text);
+    assert_eq!(job.body["job"]["result"]["urls"], 2);
+    let artifact = call(
+        &env.app,
+        Method::GET,
+        job.body["job"]["artifacts"][0]["href"].as_str().unwrap(),
+        None,
+        &headers,
+    )
+    .await;
+    assert_eq!(artifact.status, StatusCode::OK);
+    let artifact: Value = serde_json::from_str(&artifact.text).unwrap();
+    assert_eq!(artifact["sources"][0]["source"], "gau");
+    assert_eq!(artifact["sources"][0]["status"], "ok");
+    assert_eq!(artifact["sources"][1]["source"], "waybackurls");
+    assert_eq!(artifact["sources"][1]["status"], "partial");
+    assert_eq!(artifact["sources"][1]["urls"], 1);
+    assert_eq!(artifact["sources"][2]["source"], "urlscan");
+    assert_eq!(artifact["sources"][2]["status"], "ok");
+    assert_eq!(urlscan.hits.load(Ordering::SeqCst), 1);
+    assert!(artifact["sources"][1]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("7"));
+
+    let urls = call(
+        &env.app,
+        Method::GET,
+        &format!("/api/projects/{}/assets/urls", project.id),
+        None,
+        &headers,
+    )
+    .await;
+    let values: Vec<_> = urls.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|url| url["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            "https://chosen.example.test/gau?name=value",
+            "https://chosen.example.test/wayback"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn passive_api_sources_use_saved_keys_and_bound_pagination_to_the_provider() {
+    let mut env = TestEnv::new();
+    let host = "chosen.example.test";
+    let scan_key = "fixture-urlscan-0001";
+    let vt_key = "fixture-virustotal-0002";
+    let unexpected = spawn_http_server(|_| HttpResponse::new(200, "{}")).await;
+    let other_origin = format!("http://{}", unexpected.addr);
+    let archive = spawn_http_server(move |request| {
+        let mut line = request.lines().next().unwrap().split_whitespace();
+        assert_eq!(line.next(), Some("GET"));
+        let path = url::Url::parse(&format!("http://fixture{}", line.next().unwrap())).unwrap();
+        let params: std::collections::HashMap<_, _> = path.query_pairs().collect();
+        let headers = request.to_ascii_lowercase();
+        let body = match path.path() {
+            "/search" => {
+                assert!(headers.contains(&format!("api-key: {scan_key}")));
+                assert_eq!(
+                    params.get("q").unwrap(),
+                    &format!("page.domain.keyword:\"{host}\" AND task.visibility:public")
+                );
+                match params.get("search_after").map(|v| v.as_ref()) {
+                    None => json!({
+                        "results":[
+                            {"page":{"url":format!("https://{host}/scan-one")},"task":{"visibility":"public"}},
+                            {"page":{"url":format!("https://{host}/private")},"task":{"visibility":"private"},"sort":[1234,"result-2"]}
+                        ],
+                        "has_more":false
+                    }),
+                    Some("1234,result-2") => json!({
+                        "results":[
+                            {"page":{"url":format!("https://{host}/style.css?v=1")},"task":{"visibility":"public"}},
+                            {"page":{"url":format!("https://{host}/scan-two?fbclid=tracking#top")},"task":{"visibility":"public"},"sort":[5678,"result-4"]}
+                        ],
+                        "has_more":false
+                    }),
+                    _ => panic!("unexpected urlscan cursor"),
+                }
+            }
+            "/api/v3/domains/chosen.example.test/urls" => {
+                assert!(headers.contains(&format!("x-apikey: {vt_key}")));
+                match params.get("cursor").map(|v| v.as_ref()) {
+                    None => json!({
+                        "data":[
+                            {"attributes":{"url":format!("https://{host}/vt-one")}},
+                            {"attributes":{"url":"https://other.example.test/other"}},
+                            {"attributes":{"url":format!("https://{host}/static.js?v=1")}}
+                        ],
+                        "links":{"next":"?cursor=next-vt"}
+                    }),
+                    Some("next-vt") => json!({
+                        "data":[],
+                        "links":{"next":format!("{other_origin}/api/v3/domains/{host}/urls?cursor=external")}
+                    }),
+                    _ => panic!("unexpected VirusTotal cursor"),
+                }
+            }
+            _ => panic!("unexpected provider endpoint"),
+        };
+        HttpResponse::new(200, body.to_string())
+    })
+    .await;
+    env.config.urlscan_search_url = format!("http://{}/search", archive.addr);
+    env.config.virustotal_api_url = format!("http://{}/api/v3/", archive.addr);
+    env.app = lastest::api::router(Arc::new(lastest::api::AppState::new(
+        env.config.clone(),
+        env.db.clone(),
+    )));
+    let (project, _) = env.project_with_scope(
+        "passive-api-sources",
+        scope_rules(&[("tree", "example.test")]),
+        true,
+    );
+    let cookie = env.login_web().await;
+    let headers = cookie_headers(&cookie);
+    let headers = as_pairs(&headers);
+    let jobs_uri = format!("/api/projects/{}/jobs", project.id);
+    let submission = json!({
+        "task_type":"urls.passive",
+        "params":{"domains":[host],"sources":["urlscan","virustotal"],"limit":2}
+    });
+    let rejected = call(
+        &env.app,
+        Method::POST,
+        &jobs_uri,
+        Some(submission.clone()),
+        &headers,
+    )
+    .await;
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+    assert!(rejected.text.contains("VirusTotal Premium API key"));
+    assert_eq!(archive.hits.load(Ordering::SeqCst), 0);
+
+    for (id, key) in [("urlscan", scan_key), ("virustotal", vt_key)] {
+        let saved = call(
+            &env.app,
+            Method::PUT,
+            &format!("/api/settings/providers/{id}"),
+            Some(json!({"key":key})),
+            &headers,
+        )
+        .await;
+        assert_eq!(saved.status, StatusCode::NO_CONTENT, "{}", saved.text);
+    }
+    let queued = call(
+        &env.app,
+        Method::POST,
+        &jobs_uri,
+        Some(submission),
+        &headers,
+    )
+    .await;
+    assert_eq!(queued.status, StatusCode::ACCEPTED, "{}", queued.text);
+    let job_id = queued.body["job"]["id"].as_str().unwrap();
+
+    let claim = env
+        .db
+        .claim_next_job("provider fixture", 30)
+        .unwrap()
+        .unwrap();
+    Worker::new(env.config.clone(), env.db.clone())
+        .run_claimed(
+            claim.job,
+            claim.attempt_id,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(archive.hits.load(Ordering::SeqCst), 4);
+    assert_eq!(unexpected.hits.load(Ordering::SeqCst), 0);
+
+    let job = call(
+        &env.app,
+        Method::GET,
+        &format!("/api/jobs/{job_id}"),
+        None,
+        &headers,
+    )
+    .await;
+    assert_eq!(job.body["job"]["status"], "partial", "{}", job.text);
+    let sources = &job.body["job"]["result"]["sources"];
+    assert_eq!(sources[0]["source"], "urlscan");
+    assert_eq!(sources[0]["urls"], 2);
+    assert_eq!(sources[1]["source"], "virustotal");
+    assert_eq!(sources[1]["urls"], 1);
+    assert_eq!(sources[1]["status"], "partial");
+    assert!(sources[1]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("unexpected endpoint"));
+
+    let artifact = call(
+        &env.app,
+        Method::GET,
+        job.body["job"]["artifacts"][0]["href"].as_str().unwrap(),
+        None,
+        &headers,
+    )
+    .await;
+    assert_eq!(artifact.status, StatusCode::OK);
+    for key in [scan_key, vt_key] {
+        assert!(!job.text.contains(key));
+        assert!(!artifact.text.contains(key));
+    }
+
+    let urls = call(
+        &env.app,
+        Method::GET,
+        &format!("/api/projects/{}/assets/urls", project.id),
+        None,
+        &headers,
+    )
+    .await;
+    let values: Vec<_> = urls.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|url| url["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            "https://chosen.example.test/scan-one",
+            "https://chosen.example.test/scan-two",
+            "https://chosen.example.test/vt-one",
+        ]
+    );
+}

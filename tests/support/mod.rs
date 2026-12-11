@@ -7,8 +7,10 @@ use http_body_util::BodyExt;
 use lastest::auth::AuthService;
 use lastest::config::Config;
 use lastest::db::projects::ScopeRevision;
+use lastest::db::proxies::{AliveProxyResult, ProxyCandidate, ProxyCheckConfig};
 use lastest::db::Db;
 use lastest::domain::{Project, ScopeStatus};
+use lastest::net::socks::SocksProtocol;
 use lastest::scope::{Scope, ScopeRule};
 use lastest::tasks::TaskContext;
 use serde_json::Value;
@@ -267,6 +269,45 @@ pub fn as_pairs<'a>(values: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a s
         .collect()
 }
 
+pub fn save_combined_proxies(env: &TestEnv, proxies: &[(SocksProtocol, u16)]) -> String {
+    let entries: Vec<ProxyCandidate> = proxies
+        .iter()
+        .enumerate()
+        .map(|(index, (proxy_type, port))| ProxyCandidate {
+            id: format!("fixture-{}", index + 1),
+            proxy_type: *proxy_type,
+            host: "127.0.0.1".to_string(),
+            port: *port,
+        })
+        .collect();
+    let list = env
+        .db
+        .save_proxy_list("admin", "combined.txt", &entries, &[])
+        .expect("proxy list saved");
+    let config = ProxyCheckConfig::default();
+    let (_, check) = env
+        .db
+        .start_proxy_check("admin", Some(&list.id), &config)
+        .expect("proxy check started");
+    let alive: Vec<AliveProxyResult> = entries
+        .iter()
+        .map(|entry| AliveProxyResult {
+            id: entry.id.clone(),
+            proxy_type: entry.proxy_type,
+            host: entry.host.clone(),
+            port: entry.port,
+            latency_ms: 2,
+            negative_check_enabled: false,
+            negative_check_note: String::new(),
+            checked_at: "2026-12-10T12:00:00Z".to_string(),
+        })
+        .collect();
+    env.db
+        .finish_proxy_check(&check.id, "completed", alive.len(), &alive, &[], None)
+        .unwrap();
+    list.id
+}
+
 pub fn scope_rules(items: &[(&str, &str)]) -> Vec<ScopeRule> {
     items
         .iter()
@@ -438,13 +479,133 @@ where
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SocksBehavior {
+    Open,
+    Refused,
+    Close,
+}
+
+pub struct SocksServer {
+    pub addr: SocketAddr,
+    pub hits: Arc<AtomicUsize>,
+    pub targets: Arc<Mutex<Vec<(String, u16)>>>,
+    shutdown: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SocksServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.handle.abort();
+    }
+}
+
+async fn read_exact(stream: &mut tokio::net::TcpStream, buffer: &mut [u8]) -> bool {
+    use tokio::io::AsyncReadExt;
+    stream.read_exact(buffer).await.is_ok()
+}
+
+/// Minimal SOCKS5 responder used by combined-proxy scan tests.
+pub async fn spawn_socks5_proxy(behavior: SocksBehavior) -> SocksServer {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let hits_clone = hits.clone();
+    let targets_clone = targets.clone();
+    let shutdown_clone = shutdown.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            if shutdown_clone.load(Ordering::SeqCst) {
+                break;
+            }
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await;
+            let Ok(Ok((mut stream, _))) = accepted else {
+                continue;
+            };
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let targets = targets_clone.clone();
+            tokio::spawn(async move {
+                let mut greeting = [0u8; 3];
+                if !read_exact(&mut stream, &mut greeting).await || greeting != [5, 1, 0] {
+                    return;
+                }
+                if tokio::io::AsyncWriteExt::write_all(&mut stream, &[5, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut head = [0u8; 4];
+                if !read_exact(&mut stream, &mut head).await {
+                    return;
+                }
+                let target = match head[3] {
+                    1 => {
+                        let mut ip = [0u8; 4];
+                        if !read_exact(&mut stream, &mut ip).await {
+                            return;
+                        }
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    }
+                    3 => {
+                        let mut len = [0u8; 1];
+                        if !read_exact(&mut stream, &mut len).await {
+                            return;
+                        }
+                        let mut name = vec![0u8; len[0] as usize];
+                        if !read_exact(&mut stream, &mut name).await {
+                            return;
+                        }
+                        String::from_utf8_lossy(&name).to_string()
+                    }
+                    4 => {
+                        let mut ip = [0u8; 16];
+                        if !read_exact(&mut stream, &mut ip).await {
+                            return;
+                        }
+                        std::net::Ipv6Addr::from(ip).to_string()
+                    }
+                    _ => return,
+                };
+                let mut port = [0u8; 2];
+                if !read_exact(&mut stream, &mut port).await {
+                    return;
+                }
+                targets
+                    .lock()
+                    .unwrap()
+                    .push((target, u16::from_be_bytes(port)));
+                if behavior == SocksBehavior::Close {
+                    return;
+                }
+                let reply = if behavior == SocksBehavior::Open {
+                    [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0]
+                } else {
+                    [5u8, 5, 0, 1, 0, 0, 0, 0, 0, 0]
+                };
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &reply).await;
+            });
+        }
+    });
+    SocksServer {
+        addr,
+        hits,
+        targets,
+        shutdown,
+        handle,
+    }
+}
+
 pub struct DnsServer {
     pub addr: SocketAddr,
     pub queries: Arc<Mutex<Vec<(String, u16)>>>,
     shutdown: Arc<AtomicBool>,
     handle: tokio::task::JoinHandle<()>,
 }
-
 impl Drop for DnsServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);

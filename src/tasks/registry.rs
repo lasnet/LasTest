@@ -244,7 +244,7 @@ pub fn task_types(config: &Config) -> Vec<TaskTypeInfo> {
         },
         TaskTypeInfo {
             name: "urls.passive",
-            title: "Passive URL collection (Wayback CDX and Common Crawl)",
+            title: "Passive URL collection",
             category: "recon",
             result_format_version: "1",
             available: true,
@@ -254,12 +254,20 @@ pub fn task_types(config: &Config) -> Vec<TaskTypeInfo> {
                 "type": "object",
                 "properties": {
                     "domains": {"type": "array", "items": {"type": "string"}},
-                    "sources": {"type": "array", "items": {"enum": ["wayback","commoncrawl"]}},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 5000}
+                    "sources": {
+                        "type": "array",
+                        "items": {"enum": super::passive::url_sources(config)},
+                        "default": super::passive::DEFAULT_URL_SOURCES
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": config.max_queue_targets}
                 },
                 "additionalProperties": false
             }),
-            limits: json!({"max_urls": config.max_queue_targets, "timeout_seconds": config.http_timeout_seconds}),
+            limits: json!({
+                "max_urls": config.max_queue_targets,
+                "timeout_seconds": config.http_timeout_seconds,
+                "external_timeout_seconds": config.url_tools_timeout_seconds
+            }),
             inputs: vec!["in-scope domains"],
             outputs: vec!["URL observations with source"],
         },
@@ -317,12 +325,16 @@ pub fn task_types(config: &Config) -> Vec<TaskTypeInfo> {
                 "properties": {
                     "ips": {"type": "array", "items": {"type": "string"}},
                     "ports": {"type": "array", "items": {"type": "integer"}},
-                    "proxy_profile": {"type": "string"}
+                    "proxy_profile": {"type": "string", "deprecated": true, "description": "Legacy named SOCKS5 profile from server configuration"},
+                    "use_combined_proxies": {"type": "boolean", "default": false, "description": "Use the combined SOCKS result from Administration → SOCKS"},
+                    "proxy_list_id": {"type": "string", "description": "Use one saved SOCKS list instead of the combined result"},
+                    "proxy_attempts": {"type": "integer", "minimum": 1, "maximum": crate::tasks::proxy_scan::MAX_ATTEMPTS, "default": crate::tasks::proxy_scan::DEFAULT_ATTEMPTS, "description": "Distinct SOCKS proxies tried per port"},
+                    "proxy_confirmations": {"type": "integer", "minimum": 1, "maximum": crate::tasks::proxy_scan::MAX_ATTEMPTS, "default": crate::tasks::proxy_scan::DEFAULT_CONFIRMATIONS, "description": "Successful proxies required before a port is open"}
                 },
                 "required": ["ips"],
                 "additionalProperties": false
             }),
-            limits: json!({"max_ips": 256, "max_ports": 1024, "timeout_seconds": config.http_timeout_seconds}),
+            limits: json!({"max_ips": 256, "max_ports": 1024, "timeout_seconds": config.http_timeout_seconds, "proxy_attempts_max": crate::tasks::proxy_scan::MAX_ATTEMPTS, "proxy_confirmations_default": crate::tasks::proxy_scan::DEFAULT_CONFIRMATIONS}),
             inputs: vec!["explicit IP/CIDR scope"],
             outputs: vec!["confirmed port observations", "candidate/error diagnostics"],
         },
@@ -342,12 +354,16 @@ pub fn task_types(config: &Config) -> Vec<TaskTypeInfo> {
                 "type": "object",
                 "properties": {
                     "ips": {"type": "array", "items": {"type": "string"}},
-                    "ports": {"type": "array", "items": {"type": "integer"}}
+                    "ports": {"type": "array", "items": {"type": "integer"}},
+                    "use_combined_proxies": {"type": "boolean", "default": false, "description": "Run Nmap through proxychains and the combined SOCKS result"},
+                    "proxy_list_id": {"type": "string", "description": "Run Nmap through proxychains and one saved SOCKS list"},
+                    "proxy_attempts": {"type": "integer", "minimum": 1, "maximum": crate::tasks::proxy_scan::MAX_ATTEMPTS, "default": crate::tasks::proxy_scan::DEFAULT_ATTEMPTS, "description": "Distinct SOCKS proxies tried per target"},
+                    "proxy_confirmations": {"type": "integer", "minimum": 1, "maximum": crate::tasks::proxy_scan::MAX_ATTEMPTS, "default": crate::tasks::proxy_scan::DEFAULT_CONFIRMATIONS, "description": "Successful proxies required before a port is open"}
                 },
                 "required": ["ips"],
                 "additionalProperties": false
             }),
-            limits: json!({"max_ips": 128, "max_ports": 1024, "timeout_seconds": config.nmap_timeout_seconds, "max_output_bytes": config.nmap_max_output_bytes}),
+            limits: json!({"max_ips": 128, "max_ports": 1024, "timeout_seconds": config.nmap_timeout_seconds, "max_output_bytes": config.nmap_max_output_bytes, "proxy_attempts_max": crate::tasks::proxy_scan::MAX_ATTEMPTS, "proxy_confirmations_default": crate::tasks::proxy_scan::DEFAULT_CONFIRMATIONS}),
             inputs: vec!["explicit IP/CIDR scope"],
             outputs: vec!["service observations", "Nmap XML artifact"],
         },

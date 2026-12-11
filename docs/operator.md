@@ -72,11 +72,11 @@ lastest --data-dir /data restore --from ./backup-2026-11-15 --force
 | `assets.enrich` | project-local candidate_ids/asset_ids или committed-вход цепочки; `http_enrichment` (default false) | снимок enrichment: DNS, HTTP, порты (confirmed/passive), сеть, технологии |
 | `assets.classify` | project-local кандидаты/активы или committed-вход цепочки | группы технологий, категории, surface hints, confidence/interest и evidence |
 | `http.probe` | roots или URL | проверенный IP, URL, status, title, server, TLS, технологии |
-| `urls.passive` | домены | Wayback CDX и Common Crawl URL с источником |
+| `urls.passive` | DNS Assets или разрешённые домены, `sources` | пассивные URL с источником: `wayback`, `commoncrawl`, `gau`, `waybackurls`, `urlscan`, `virustotal` |
 | `http.crawl` | seeds | ограниченный HTML-обход, внешние ссылки как denied |
 | `paths.discover` | base URLs + слова | найденные пути, soft-404 отдельно |
-| `tcp.connect` | явные IP + порты, optional SOCKS5 | подтверждённые, кандидаты (timeout/error), закрытые |
-| `nmap.profile` | явные IP + порты | фиксированный unprivileged `-sT -sV`, XML, службы |
+| `tcp.connect` | явные IP + порты, optional SOCKS5 profile или Combined SOCKS (`use_combined_proxies`) | подтверждённые, кандидаты (timeout/error), закрытые; голоса и прокси |
+| `nmap.profile` | явные IP + порты; optional Combined SOCKS через proxychains | фиксированный unprivileged `-sT -sV`, XML, службы; в proxied-режиме — TCP connect без version detection и с подтверждением |
 | `web.checks` | HTTPS targets | HSTS, срок сертификата, Secure cookie |
 
 ## Asset Discovery
@@ -92,6 +92,23 @@ lastest --data-dir /data restore --from ./backup-2026-11-15 --force
 Чтобы использовать свой список в dnsx, загрузите TXT и задайте имя в **Settings → WordList**. Затем в настройках **Subdomain Enumeration** включите dnsx, выберите список и сохраните настройки модуля.
 
 Ограничения контура: нет полного языка/каталога шаблонов Nuclei, браузерного JS-обхода, расписаний, OSINT/phishing-заглушек, сырых пакетов Nmap, OS detection и NSE. Импорт исторических Nuclei findings поддерживается.
+
+## Port Scanning через SOCKS
+
+1. В Administration → SOCKS загрузите списки и выполните Run check. Combined results
+   собирает рабочие прокси по последней завершённой проверке каждого списка.
+2. В Port Scanning · Settings включите **Scan through SOCKS proxies** и выберите
+   **Proxy source**: Combined results или конкретный сохранённый список. Рядом показано
+   число рабочих прокси; полный список остаётся у администратора.
+3. В задачах задайте **Proxy attempts** (по умолчанию 3) и **Confirmations required**
+   (по умолчанию 2), 1–10. Подтверждений не может быть больше попыток.
+4. Запустите сканирование. `tcp.connect` подтверждает порт после заданного числа
+   успешных CONNECT через разные прокси; один успех остаётся кандидатом. `nmap.profile`
+   работает через proxychains и выполняет TCP connect discovery без определения версий
+   служб. Nmap и proxychains входят в Docker-образ.
+5. Выключенный переключатель означает прямое подключение с IP worker. Если выбранный
+   источник пуст, изменился или не имеет завершённой проверки, задача завершается
+   ошибкой без автоматического перехода на прямое подключение.
 
 ## Частичные ошибки и отмена
 

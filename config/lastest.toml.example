@@ -34,6 +34,8 @@ certspotter_url = "https://api.certspotter.com/v1/issuances"
 certspotter_token = ""
 wayback_url = "https://web.archive.org/cdx/search/cdx"
 commoncrawl_url = "https://index.commoncrawl.org/collinfo.json"
+urlscan_search_url = "https://urlscan.io/api/v1/search/"
+virustotal_api_url = "https://www.virustotal.com/api/v3"
 shodan_internetdb_url = "https://internetdb.shodan.io"
 censys_url = "https://search.censys.io/api/v2/hosts"
 censys_api_id = ""
@@ -57,6 +59,12 @@ provider_max_candidates = 1000
 discovery_refresh_seconds = 3600
 max_discovery_candidates = 1000
 
+# External sources in Web Crawling. Set executable paths on API and worker.
+# The Docker image sets LASTEST_GAU_PATH=/usr/local/bin/gau.
+# gau_path = "/usr/local/bin/gau"
+# waybackurls_path = "/usr/local/bin/waybackurls"
+url_tools_timeout_seconds = 60
+
 # Optional DNS server (host:port) for split-horizon/local stands.
 # dns_server = "127.0.0.1:5353"
 
@@ -65,7 +73,10 @@ tls_expiry_warning_days = 30
 
 # Optional Nmap adapter. The profile is fixed to unprivileged TCP service
 # detection; raw packets, OS detection and NSE are outside this release.
+# Nmap and proxychains-ng are included in the Docker image. For a native
+# worker, install them and set absolute paths.
 # nmap_path = "/usr/bin/nmap"
+# proxychains_path = "/usr/bin/proxychains4"
 # The Docker image sets LASTEST_WHATWEB_PATH=/opt/whatweb/whatweb.
 # For a worker outside Docker, install WhatWeb 0.6.4 and set its path.
 # whatweb_path = "/usr/local/bin/whatweb"

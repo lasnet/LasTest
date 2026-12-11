@@ -192,6 +192,15 @@ echo "[9/9] verify bundled tools, offline WhatWeb and non-root runtime"
 docker run --rm --entrypoint /usr/local/bin/subfinder "$LASTEST_IMAGE" -version
 docker run --rm -i --network none --read-only --tmpfs /tmp:size=64m,mode=1777 \
   --cap-drop ALL --security-opt no-new-privileges:true --entrypoint sh "$LASTEST_IMAGE" -eu <<'SH'
+test "$LASTEST_GAU_PATH" = /usr/local/bin/gau
+test -r /usr/share/licenses/gau/LICENSE
+"$LASTEST_GAU_PATH" --version | grep -F '2.2.4'
+test "$LASTEST_NMAP_PATH" = /usr/bin/nmap
+test "$LASTEST_PROXYCHAINS_PATH" = /usr/bin/proxychains4
+test -x "$LASTEST_NMAP_PATH"
+test -x "$LASTEST_PROXYCHAINS_PATH"
+"$LASTEST_NMAP_PATH" --version | grep -F 'Nmap version'
+"$LASTEST_PROXYCHAINS_PATH" --help 2>&1 | grep -F 'proxychains'
 test "$LASTEST_WHATWEB_PATH" = /opt/whatweb/whatweb
 test -r /opt/whatweb/LICENSE
 test -r /usr/share/licenses/whatweb/source.tar.gz
@@ -209,6 +218,8 @@ ruby -rjson -e '
 '
 SH
 cli task-types | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["limitations"]["max_concurrent_jobs"]==4; items=d["task_types"]; assert all(any(item["name"]==name and item["available"] for item in items) for name in ["subdomains.subfinder", "dns.wordlist"]); dns=next(item for item in items if item["name"]=="dns.wordlist"); assert dns["params_schema"]["properties"]["concurrency"]=={"type":"integer","enum":[4,8,16],"default":8}; assert dns["limits"]["timeout_seconds"]==7200'
+cli task-types | python3 -c 'import json,sys; task=next(item for item in json.load(sys.stdin)["task_types"] if item["name"]=="urls.passive"); sources=task["params_schema"]["properties"]["sources"]; assert sources["items"]["enum"]==["wayback","commoncrawl","urlscan","virustotal","gau"]; assert sources["default"]==["wayback","commoncrawl"]'
+cli task-types | python3 -c 'import json,sys; items=json.load(sys.stdin)["task_types"]; tcp=next(item for item in items if item["name"]=="tcp.connect"); props=tcp["params_schema"]["properties"]; assert props["proxy_attempts"]["default"]==3 and props["proxy_attempts"]["maximum"]==10; assert props["proxy_confirmations"]["default"]==2; assert "proxy_list_id" in props; nmap=next(item for item in items if item["name"]=="nmap.profile"); assert nmap["available"] and nmap["params_schema"]["properties"]["proxy_attempts"]["default"]==3'
 docker run --rm --entrypoint sh "$LASTEST_IMAGE" -eu -c \
   'command -v dnsx && ! command -v dnsmap && ! command -v go && ! command -v cargo && ! command -v python3 && ! command -v gcc'
 IMAGE_USER="$(docker image inspect --format '{{.Config.User}}' "$LASTEST_IMAGE")"

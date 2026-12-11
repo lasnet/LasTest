@@ -47,6 +47,11 @@ pub struct Config {
     pub certspotter_token: Option<String>,
     pub wayback_url: String,
     pub commoncrawl_url: String,
+    pub urlscan_search_url: String,
+    pub virustotal_api_url: String,
+    pub gau_path: Option<PathBuf>,
+    pub waybackurls_path: Option<PathBuf>,
+    pub url_tools_timeout_seconds: u64,
     pub shodan_internetdb_url: String,
     pub censys_url: String,
     pub censys_api_id: Option<String>,
@@ -67,6 +72,7 @@ pub struct Config {
     pub session_cookie_names: Vec<String>,
     pub tls_expiry_warning_days: i64,
     pub nmap_path: Option<PathBuf>,
+    pub proxychains_path: Option<PathBuf>,
     pub subfinder_path: Option<PathBuf>,
     pub dnsmap_path: Option<PathBuf>,
     pub whatweb_path: Option<PathBuf>,
@@ -144,6 +150,11 @@ impl Default for Config {
             certspotter_token: None,
             wayback_url: "https://web.archive.org/cdx/search/cdx".to_string(),
             commoncrawl_url: "https://index.commoncrawl.org/collinfo.json".to_string(),
+            urlscan_search_url: "https://urlscan.io/api/v1/search/".into(),
+            virustotal_api_url: "https://www.virustotal.com/api/v3".into(),
+            gau_path: None,
+            waybackurls_path: None,
+            url_tools_timeout_seconds: 60,
             shodan_internetdb_url: "https://internetdb.shodan.io".to_string(),
             censys_url: "https://search.censys.io/api/v2/hosts".to_string(),
             censys_api_id: None,
@@ -164,6 +175,7 @@ impl Default for Config {
             session_cookie_names: vec!["session".to_string(), "sessionid".to_string()],
             tls_expiry_warning_days: 30,
             nmap_path: None,
+            proxychains_path: None,
             subfinder_path: None,
             dnsmap_path: None,
             whatweb_path: None,
@@ -238,6 +250,17 @@ impl Config {
             self.dns_wordlist_timeout_seconds = value
                 .parse()
                 .context("LASTEST_DNS_WORDLIST_TIMEOUT_SECONDS must be a positive integer")?;
+        }
+        if let Ok(value) = std::env::var("LASTEST_GAU_PATH") {
+            self.gau_path = (!value.trim().is_empty()).then(|| PathBuf::from(value.trim()));
+        }
+        if let Ok(value) = std::env::var("LASTEST_WAYBACKURLS_PATH") {
+            self.waybackurls_path = (!value.trim().is_empty()).then(|| PathBuf::from(value.trim()));
+        }
+        if let Ok(value) = std::env::var("LASTEST_URL_TOOLS_TIMEOUT_SECONDS") {
+            self.url_tools_timeout_seconds = value
+                .parse()
+                .context("LASTEST_URL_TOOLS_TIMEOUT_SECONDS must be a positive integer")?;
         }
         if let Ok(value) = std::env::var("LASTEST_DNSX_PATH") {
             self.dnsx_path = (!value.trim().is_empty()).then(|| PathBuf::from(value));
@@ -338,6 +361,11 @@ impl Config {
                 self.nmap_path = Some(PathBuf::from(value));
             }
         }
+        if let Ok(value) = std::env::var("LASTEST_PROXYCHAINS_PATH") {
+            if !value.trim().is_empty() {
+                self.proxychains_path = Some(PathBuf::from(value.trim()));
+            }
+        }
         Ok(())
     }
 
@@ -349,6 +377,9 @@ impl Config {
         );
         if self.dns_wordlist_timeout_seconds == 0 {
             anyhow::bail!("dns_wordlist_timeout_seconds must be positive");
+        }
+        if self.url_tools_timeout_seconds == 0 {
+            anyhow::bail!("url_tools_timeout_seconds must be positive");
         }
         if self.subfinder_timeout_seconds == 0 {
             anyhow::bail!("subfinder_timeout_seconds must be positive");
@@ -381,6 +412,8 @@ impl Config {
             ("shodan_internetdb_url", &self.shodan_internetdb_url),
             ("censys_url", &self.censys_url),
             ("censys_platform_url", &self.censys_platform_url),
+            ("urlscan_search_url", &self.urlscan_search_url),
+            ("virustotal_api_url", &self.virustotal_api_url),
         ] {
             let parsed =
                 url::Url::parse(endpoint).map_err(|_| anyhow::anyhow!("invalid {name}"))?;
@@ -491,6 +524,12 @@ impl Config {
                 .filter_map(|item| item.parse::<IpNet>().ok())
                 .collect(),
         )
+    }
+
+    pub fn proxychains_available(&self) -> bool {
+        self.proxychains_path
+            .as_ref()
+            .is_some_and(|path| path.is_file())
     }
 
     pub fn http_timeout(&self) -> Duration {

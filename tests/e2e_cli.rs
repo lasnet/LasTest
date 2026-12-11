@@ -155,6 +155,9 @@ async fn cli_doctor_bootstrap_workflow_persistence_and_import_smoke() {
     assert!(html.contains(&format!("/styles.css?v={css_version}\"")));
     let js = js.text().await.unwrap();
     assert!(js.contains("/api/auth/login"));
+    assert!(js.contains("/api/proxies/availability"));
+    assert!(js.contains("use_combined_proxies"));
+    assert!(js.contains("Scan through SOCKS proxies"));
     assert!(!js.contains("mock data"));
     let client = reqwest::Client::new();
     let cached = client

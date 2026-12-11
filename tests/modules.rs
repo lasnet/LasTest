@@ -1,13 +1,14 @@
 mod support;
 
+use lastest::net::socks::SocksProtocol;
 use lastest::scope::Scope;
 use lastest::tasks::{dns_tasks, http_tasks, network, nmap, passive, web_checks};
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use support::{
-    encode_dns_name, make_job, scope_rules, spawn_dns_server, spawn_http_server, task_context,
-    HttpResponse, TestEnv,
+    encode_dns_name, make_job, save_combined_proxies, scope_rules, spawn_dns_server,
+    spawn_http_server, spawn_socks5_proxy, task_context, HttpResponse, SocksBehavior, TestEnv,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -327,6 +328,249 @@ async fn socks5_proxy_receives_the_validated_ip_not_a_hostname() {
     assert_eq!(captured_ip, [203, 0, 113, 10]);
     assert_eq!(captured_port, 8443);
     handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn combined_socks_proxies_confirm_ports_and_keep_candidates_separate() {
+    let env = TestEnv::new();
+    let open_a = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let open_b = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let refused = spawn_socks5_proxy(SocksBehavior::Refused).await;
+    save_combined_proxies(
+        &env,
+        &[
+            (SocksProtocol::Socks5, open_a.addr.port()),
+            (SocksProtocol::Socks5, open_b.addr.port()),
+            (SocksProtocol::Socks5, refused.addr.port()),
+        ],
+    );
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let ctx = task_context(&env, scope, "combined-open");
+    let job = make_job(
+        "tcp.connect",
+        json!({"ips": ["203.0.113.10"], "ports": [8443], "use_combined_proxies": true}),
+    );
+    let outcome = network::run_tcp(&job, &ctx).await.unwrap();
+    assert_eq!(outcome.result["connection"], "socks");
+    assert_eq!(outcome.result["proxy_source"], "combined");
+    assert_eq!(
+        outcome.result["confirmed_ports"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(outcome.result["confirmed_ports"][0]["votes"], 2);
+    assert!(outcome.result["candidate_ports"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(outcome.counters.errors, 0);
+    let observation = outcome.observations.first().unwrap();
+    assert_eq!(observation.data["state"], "open");
+    assert_eq!(observation.data["proxy_source"], "combined");
+    assert!(!serde_json::to_string(&outcome.result)
+        .unwrap()
+        .contains("127.0.0.1"));
+    assert!(!serde_json::to_string(&observation.data)
+        .unwrap()
+        .contains("127.0.0.1"));
+
+    let candidate_env = TestEnv::new();
+    let open = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let refused_a = spawn_socks5_proxy(SocksBehavior::Refused).await;
+    let refused_b = spawn_socks5_proxy(SocksBehavior::Refused).await;
+    save_combined_proxies(
+        &candidate_env,
+        &[
+            (SocksProtocol::Socks5, open.addr.port()),
+            (SocksProtocol::Socks5, refused_a.addr.port()),
+            (SocksProtocol::Socks5, refused_b.addr.port()),
+        ],
+    );
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let ctx = task_context(&candidate_env, scope, "combined-candidate");
+    let outcome = network::run_tcp(&job, &ctx).await.unwrap();
+    assert!(outcome.result["confirmed_ports"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(outcome.result["candidate_ports"][0]["state"], "candidate");
+    assert_eq!(outcome.result["candidate_ports"][0]["votes"], 1);
+    assert_eq!(outcome.counters.errors, 0);
+}
+
+#[tokio::test]
+async fn selected_saved_socks_list_is_used_instead_of_combined_results() {
+    let env = TestEnv::new();
+    let open_a = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let refused_a1 = spawn_socks5_proxy(SocksBehavior::Refused).await;
+    let refused_a2 = spawn_socks5_proxy(SocksBehavior::Refused).await;
+    let list_a = save_combined_proxies(
+        &env,
+        &[
+            (SocksProtocol::Socks5, open_a.addr.port()),
+            (SocksProtocol::Socks5, refused_a1.addr.port()),
+            (SocksProtocol::Socks5, refused_a2.addr.port()),
+        ],
+    );
+    let open_b1 = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let open_b2 = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let refused_b = spawn_socks5_proxy(SocksBehavior::Refused).await;
+    let list_b = save_combined_proxies(
+        &env,
+        &[
+            (SocksProtocol::Socks5, open_b1.addr.port()),
+            (SocksProtocol::Socks5, open_b2.addr.port()),
+            (SocksProtocol::Socks5, refused_b.addr.port()),
+        ],
+    );
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let ctx = task_context(&env, scope, "list-source");
+
+    let job_a = make_job(
+        "tcp.connect",
+        json!({"ips": ["203.0.113.10"], "ports": [8443], "proxy_list_id": list_a, "proxy_attempts": 3, "proxy_confirmations": 2}),
+    );
+    let outcome_a = network::run_tcp(&job_a, &ctx).await.unwrap();
+    assert_eq!(outcome_a.result["proxy_source"], "list");
+    assert_eq!(outcome_a.result["proxy_list_id"], list_a);
+    assert!(outcome_a.result["confirmed_ports"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(outcome_a.result["candidate_ports"][0]["state"], "candidate");
+
+    let job_b = make_job(
+        "tcp.connect",
+        json!({"ips": ["203.0.113.10"], "ports": [8443], "proxy_list_id": list_b, "proxy_attempts": 3, "proxy_confirmations": 2}),
+    );
+    let outcome_b = network::run_tcp(&job_b, &ctx).await.unwrap();
+    assert_eq!(outcome_b.result["proxy_source"], "list");
+    assert_eq!(
+        outcome_b.result["confirmed_ports"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(outcome_b.result["confirmed_ports"][0]["votes"], 2);
+}
+
+#[tokio::test]
+async fn dead_combined_proxies_never_become_closed_ports() {
+    let env = TestEnv::new();
+    let dead_a = spawn_socks5_proxy(SocksBehavior::Close).await;
+    let dead_b = spawn_socks5_proxy(SocksBehavior::Close).await;
+    let dead_c = spawn_socks5_proxy(SocksBehavior::Close).await;
+    save_combined_proxies(
+        &env,
+        &[
+            (SocksProtocol::Socks5, dead_a.addr.port()),
+            (SocksProtocol::Socks5, dead_b.addr.port()),
+            (SocksProtocol::Socks5, dead_c.addr.port()),
+        ],
+    );
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let ctx = task_context(&env, scope, "combined-dead");
+    let job = make_job(
+        "tcp.connect",
+        json!({"ips": ["203.0.113.10"], "ports": [8443], "use_combined_proxies": true}),
+    );
+    let outcome = network::run_tcp(&job, &ctx).await.unwrap();
+    assert!(outcome.result["closed_ports"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(outcome.result["candidate_ports"][0]["state"], "error");
+    assert_eq!(outcome.counters.errors, 1);
+}
+
+#[tokio::test]
+async fn configurable_proxy_attempts_and_confirmations_are_used() {
+    let env = TestEnv::new();
+    let first = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let second = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let third = spawn_socks5_proxy(SocksBehavior::Open).await;
+    save_combined_proxies(
+        &env,
+        &[
+            (SocksProtocol::Socks5, first.addr.port()),
+            (SocksProtocol::Socks5, second.addr.port()),
+            (SocksProtocol::Socks5, third.addr.port()),
+        ],
+    );
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let ctx = task_context(&env, scope, "combined-config");
+    let job = make_job(
+        "tcp.connect",
+        json!({
+            "ips": ["203.0.113.10"],
+            "ports": [8443],
+            "use_combined_proxies": true,
+            "proxy_attempts": 1,
+            "proxy_confirmations": 1
+        }),
+    );
+    let outcome = network::run_tcp(&job, &ctx).await.unwrap();
+    assert_eq!(
+        outcome.result["confirmed_ports"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(outcome.result["confirmed_ports"][0]["votes"], 1);
+    assert_eq!(outcome.result["confirmed_ports"][0]["attempts"], 1);
+    assert_eq!(outcome.result["proxy_attempts"], 1);
+    assert_eq!(outcome.result["proxy_confirmations"], 1);
+}
+
+#[tokio::test]
+async fn nmap_proxied_mode_requires_two_confirmations_and_records_attempts() {
+    let env = TestEnv::new();
+    let temp = tempfile::TempDir::new().unwrap();
+    let script = temp.path().join("fake-proxychains");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+xml=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -oX) shift; xml="$1";;
+  esac
+  shift
+done
+printf '%s' '<?xml version="1.0"?><nmaprun><host><address addr="203.0.113.10" addrtype="ipv4"/><ports><port protocol="tcp" portid="443"><state state="open"/></port></ports></host></nmaprun>' > "$xml"
+echo "Nmap scan report for 203.0.113.10"
+echo "Nmap done: 1 IP address (1 host up) scanned"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    save_combined_proxies(
+        &env,
+        &[
+            (SocksProtocol::Socks5, 1080),
+            (SocksProtocol::Socks5, 1081),
+            (SocksProtocol::Socks5, 1082),
+        ],
+    );
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let mut ctx = task_context(&env, scope, "nmap-proxied");
+    ctx.config.nmap_path = Some(script.clone());
+    ctx.config.proxychains_path = Some(script);
+    let job = make_job(
+        "nmap.profile",
+        json!({"ips": ["203.0.113.10"], "ports": [443], "use_combined_proxies": true}),
+    );
+    let outcome = nmap::run(&job, &ctx).await.unwrap();
+    assert_eq!(outcome.result["mode"], "nmap_proxied");
+    assert_eq!(
+        outcome.result["confirmed_ports"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(outcome.result["confirmed_ports"][0]["votes"], 3);
+    assert_eq!(outcome.result["attempts"].as_array().unwrap().len(), 3);
+    assert_eq!(outcome.counters.errors, 0);
+    assert!(!serde_json::to_string(&outcome.result)
+        .unwrap()
+        .contains("127.0.0.1"));
 }
 
 #[tokio::test]

@@ -1,7 +1,9 @@
+use crate::config::Config;
 use crate::domain::Job;
 use crate::scope::normalize_domain;
 use crate::tasks::{
-    dedup_strings, discovery, ensure_target_limit, provider, web_urls, TaskContext, TaskOutcome,
+    archive_api, archive_tools, dedup_strings, discovery, ensure_target_limit, provider, web_urls,
+    TaskContext, TaskOutcome,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -26,6 +28,19 @@ struct UrlParams {
     #[serde(default)]
     sources: Vec<String>,
     limit: Option<usize>,
+}
+
+pub(super) const DEFAULT_URL_SOURCES: [&str; 2] = ["wayback", "commoncrawl"];
+
+pub(super) fn url_sources(config: &Config) -> Vec<&'static str> {
+    let mut sources = DEFAULT_URL_SOURCES.to_vec();
+    sources.extend(["urlscan", "virustotal"]);
+    sources.extend(
+        ["gau", "waybackurls"]
+            .into_iter()
+            .filter(|source| archive_tools::executable(config, source).is_some()),
+    );
+    sources
 }
 
 fn scope_hosts(ctx: &TaskContext) -> Vec<String> {
@@ -322,11 +337,17 @@ pub async fn run_urls_passive(job: &Job, ctx: &TaskContext) -> Result<TaskOutcom
     if domains.is_empty() {
         anyhow::bail!("no domains supplied and scope has no allowed DNS names");
     }
-    let sources = if params.sources.is_empty() {
-        vec!["wayback".to_string(), "commoncrawl".to_string()]
+    let mut sources = if params.sources.is_empty() {
+        DEFAULT_URL_SOURCES.map(str::to_owned).to_vec()
     } else {
-        params.sources
+        dedup_strings(&params.sources)
     };
+    if sources.iter().any(|source| source == "gau")
+        && !sources.iter().any(|source| source == "urlscan")
+    {
+        sources.push("urlscan".into());
+    }
+    ensure_target_limit(domains.len(), &ctx.config)?;
     let limit = params
         .limit
         .unwrap_or(1000)
@@ -349,18 +370,38 @@ pub async fn run_urls_passive(job: &Job, ctx: &TaskContext) -> Result<TaskOutcom
         for source in &sources {
             ctx.ensure_active()?;
             let result = match source.as_str() {
-                "wayback" => collect_wayback(&client, ctx, &domain, limit).await,
-                "commoncrawl" => collect_commoncrawl(&client, ctx, &domain, limit).await,
+                "wayback" => collect_wayback(&client, ctx, &domain, limit)
+                    .await
+                    .map(|urls| (urls, None)),
+                "commoncrawl" => collect_commoncrawl(&client, ctx, &domain, limit)
+                    .await
+                    .map(|urls| (urls, None)),
+                "gau" | "waybackurls" => archive_tools::collect(ctx, source, &domain, limit).await,
+                "urlscan" => {
+                    archive_api::Source::Urlscan
+                        .collect(&client, ctx, &domain, limit)
+                        .await
+                }
+                "virustotal" => {
+                    archive_api::Source::VirusTotal
+                        .collect(&client, ctx, &domain, limit)
+                        .await
+                }
                 other => Err(anyhow::anyhow!("unsupported URL source: {other}")),
             };
+            ctx.ensure_active()?;
             match result {
-                Ok(urls) => {
+                Ok((urls, warning)) => {
                     let mut added = 0usize;
                     for url in urls {
                         if !seen.insert(url.clone()) {
                             continue;
                         }
-                        let allowed = url
+                        // These collectors return only exact-host URLs after a fresh scope check.
+                        let allowed = matches!(
+                            source.as_str(),
+                            "gau" | "waybackurls" | "urlscan" | "virustotal"
+                        ) || url
                             .host_str()
                             .is_some_and(|host| ctx.scope.allows_host(host));
                         outcome.observe(
@@ -373,9 +414,17 @@ pub async fn run_urls_passive(job: &Job, ctx: &TaskContext) -> Result<TaskOutcom
                         );
                         added += 1;
                     }
-                    source_status.push(json!({
-                        "source": source, "domain": domain, "status": "ok", "urls": added
-                    }));
+                    if let Some(warning) = warning {
+                        outcome.error(format!("{source} {domain}: {warning}"));
+                        source_status.push(json!({
+                            "source": source, "domain": domain, "status": "partial",
+                            "reason": warning, "urls": added
+                        }));
+                    } else {
+                        source_status.push(json!({
+                            "source": source, "domain": domain, "status": "ok", "urls": added
+                        }));
+                    }
                 }
                 Err(err) => {
                     outcome.error(format!("{source} {domain}: {err}"));

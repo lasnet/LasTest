@@ -83,6 +83,49 @@ pub async fn status(
     ))
 }
 
+pub async fn availability(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<([(header::HeaderName, &'static str); 1], Json<Value>)> {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Viewer)?;
+    let combined = state
+        .db
+        .combined_proxy_results()
+        .map_err(ApiError::internal)?;
+    let working_count = combined.as_ref().map_or(0, Vec::len);
+    let checked_at = combined
+        .as_ref()
+        .and_then(|items| items.iter().map(|item| item.checked_at.as_str()).max())
+        .map(str::to_string);
+    let catalog = state.db.proxy_catalog().map_err(ApiError::internal)?;
+    let lists: Vec<Value> = catalog
+        .lists
+        .iter()
+        .map(|list| {
+            json!({
+                "id": list.id,
+                "filename": list.filename,
+                "working_count": list.working_count.unwrap_or(0),
+                "last_checked_at": list.last_checked_at,
+                "status": list.check.as_ref().map(|check| check.status.clone()),
+            })
+        })
+        .collect();
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "working_count": working_count,
+            "checked_at": checked_at,
+            "proxychains_configured": state.config.proxychains_available(),
+            "proxy_attempts": crate::tasks::proxy_scan::DEFAULT_ATTEMPTS,
+            "proxy_confirmations": crate::tasks::proxy_scan::DEFAULT_CONFIRMATIONS,
+            "proxy_attempts_max": crate::tasks::proxy_scan::MAX_ATTEMPTS,
+            "lists": lists,
+        })),
+    ))
+}
+
 pub async fn lists(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

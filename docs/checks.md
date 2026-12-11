@@ -10,7 +10,7 @@
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | нет предупреждений |
 | `cargo test --locked --all-targets --all-features` | все unit/integration тесты зелёные |
 | `cargo build --locked --release` | `target/release/lastest`, без Go |
-| `./scripts/e2e.sh` | первый администратор, readiness, задача, отчёт, рестарт, WhatWeb на снимке без сети, отсутствие Go/Python/компиляторов |
+| `./scripts/e2e.sh` | первый администратор, readiness, задача, отчёт, рестарт, WhatWeb на снимке без сети, встроенные Nmap/proxychains/gau, отсутствие Go/Python/компиляторов |
 | `docker compose config -q` | валидная конфигурация с настройками по умолчанию |
 | `docker compose pull` | образ по digest скачан |
 | `docker compose up -d --no-build` | API/worker без сборки |
@@ -27,6 +27,7 @@
 | Первый администратор, истечение и перевыпуск кода, миграция базы, cookie/Bearer, CSRF, роли и аудит | `tests/auth_api.rs` |
 | Очередь, FIFO при одинаковых timestamp, одновременный захват четырьмя worker без дубликатов, 1/4 параллельных слота и их пополнение, изоляция ошибок/отмены, остановка процессов, lease, stale attempt, идемпотентность, partial, лимит артефакта, порядок цепочки, публикация файлов | `tests/queue_files.rs`, `tests/worker_parallel.rs` |
 | Локальный DNS (NODATA/NXDOMAIN/SERVFAIL/REFUSED/IPv6), wildcard, CT after-пагинация и сохранение частичных результатов, обязательная A/AAAA-проверка всех четырёх задач через worker/Assets API/JSON-артефакт, HTTP/crawler, soft 404, archive sources, reverse IP provider, SOCKS5, Nmap XML, web rules | `tests/modules.rs`, unit tests `src/tasks/web_checks.rs` |
+| SOCKS в Port Scanning: Combined results и выбранный сохранённый список, настраиваемые попытки/подтверждения, кандидат при одном успехе, dead proxy не становится closed, Nmap через proxychains, доступность без адресов прокси, серверная валидация пустого пула | `tests/modules.rs`, `tests/proxy_catalog.rs` |
 | Импорт, dry-run=apply, конфликт имён, symlink, идемпотентность, архивные jobs, pending scope, backup | `tests/import.rs` |
 | Asset Discovery: адаптеры Shodan/Censys v3/legacy, границы имён, публикация кандидата и Asset только после разрешённой A/AAAA, неподтверждённые имена, классификация, общий кэш/лимитер/cooldown, цепочка с собственными committed-входами, пустой вход не классифицирует историю | `tests/asset_discovery.rs`, `tests/provider_cache.rs`, `tests/asset_discovery_chain.rs` |
 | CLI/UI API и persistence | `tests/e2e_cli.rs` |
@@ -49,7 +50,7 @@
 | DNS `dns.records` | 500 хостов / 1.58 s ≈ 317 хостов/с | локальный UDP DNS, только A, один worker, динамическая проверка scope |
 | HTTP `http.probe` | 500 URL / 2.64 s ≈ 189 запросов/с | локальный HTTP-сервер, один worker, динамическая проверка scope на каждый запрос |
 
-Ориентиры архитектуры — до 100 MiB сжатого образа и до 120 MiB памяти в простое. При отдельной проверке на Linux `amd64` образ собрался, Compose запустил API и worker по digest с `--no-build`. Размер сжатых слоёв и конфигурации в тестовом реестре составил 37 027 309 байт (35,3 MiB). Сквозной тест прошёл все девять шагов после исправления передачи stdin, имени API в сети Docker и записи правил scope в `/tmp`. Для повторной проверки можно использовать следующие команды.
+Ориентиры архитектуры — до 100 MiB сжатого образа и до 120 MiB памяти в простое. При отдельной проверке на Linux `amd64` образ собрался, Compose запустил API и worker по digest с `--no-build`. Размер сжатых слоёв и конфигурации в тестовом реестре составил 37 027 309 байт (35,3 MiB). Это значение относится к сборке до добавления Nmap и proxychains; после изменения образа размер нужно перемерить. Сквозной тест прошёл все девять шагов после исправления передачи stdin, имени API в сети Docker и записи правил scope в `/tmp`. Для повторной проверки можно использовать следующие команды.
 
 ```bash
 docker build -t lastest:local .
