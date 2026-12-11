@@ -267,7 +267,7 @@ async fn run_combined_proxy(
         let data = json!({
             "port": report.port,
             "state": report.state,
-            "proxy_source": "combined",
+            "proxy_source": pool.source.kind(),
             "open_votes": report.open_votes,
             "closed_votes": report.closed_votes,
             "proxy_failures": report.proxy_failures,
@@ -289,6 +289,7 @@ async fn run_combined_proxy(
                 "votes": report.open_votes,
                 "attempts": report.attempts.len(),
                 "proxies": report.proxies,
+                "attempt_details": report.attempts,
             })),
             "closed" => closed.push(json!({
                 "ip": report.ip.to_string(),
@@ -304,7 +305,8 @@ async fn run_combined_proxy(
                     "port": report.port,
                     "state": "error",
                     "reason": reason,
-                    "attempts": report.attempts,
+                    "attempts": report.attempts.len(),
+                    "attempt_details": report.attempts,
                 }));
                 outcome.error(format!(
                     "{}:{} could not be confirmed through SOCKS: {} proxy failure(s): {}",
@@ -316,8 +318,9 @@ async fn run_combined_proxy(
                 "port": report.port,
                 "state": "candidate",
                 "votes": report.open_votes,
-                "attempts": report.attempts,
+                "attempts": report.attempts.len(),
                 "proxies": report.proxies,
+                "attempt_details": report.attempts,
             })),
         }
         outcome.processed();
@@ -331,6 +334,7 @@ async fn run_combined_proxy(
         "proxy_list_id": pool.source.list_id(),
         "proxy_count": pool.endpoints.len(),
         "proxy_pool_skipped": pool.skipped,
+        "proxy_unverified_skipped": pool.unverified_skipped,
         "proxy_attempts": attempts,
         "proxy_confirmations": confirmations,
         "proxy_failures": proxy_failure_count,

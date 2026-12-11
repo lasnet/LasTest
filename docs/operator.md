@@ -95,8 +95,10 @@ lastest --data-dir /data restore --from ./backup-2026-11-15 --force
 
 ## Port Scanning через SOCKS
 
-1. В Administration → SOCKS загрузите списки и выполните Run check. Combined results
-   собирает рабочие прокси по последней завершённой проверке каждого списка.
+1. В Administration → SOCKS загрузите списки и выполните Run check с включённым
+   **Negative check**. Combined results собирает рабочие прокси по последней
+   завершённой проверке каждого списка. Прокси, проверенные без негативной проверки,
+   в сканировании не используются.
 2. В Port Scanning · Settings включите **Scan through SOCKS proxies** и выберите
    **Proxy source**: Combined results или конкретный сохранённый список. Рядом показано
    число рабочих прокси; полный список остаётся у администратора.

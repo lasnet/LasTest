@@ -270,6 +270,14 @@ pub fn as_pairs<'a>(values: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a s
 }
 
 pub fn save_combined_proxies(env: &TestEnv, proxies: &[(SocksProtocol, u16)]) -> String {
+    save_combined_proxies_with_negative(env, proxies, true)
+}
+
+pub fn save_combined_proxies_with_negative(
+    env: &TestEnv,
+    proxies: &[(SocksProtocol, u16)],
+    negative_check_enabled: bool,
+) -> String {
     let entries: Vec<ProxyCandidate> = proxies
         .iter()
         .enumerate()
@@ -297,7 +305,7 @@ pub fn save_combined_proxies(env: &TestEnv, proxies: &[(SocksProtocol, u16)]) ->
             host: entry.host.clone(),
             port: entry.port,
             latency_ms: 2,
-            negative_check_enabled: false,
+            negative_check_enabled,
             negative_check_note: String::new(),
             checked_at: "2026-12-10T12:00:00Z".to_string(),
         })
@@ -586,6 +594,56 @@ pub async fn spawn_socks5_proxy(behavior: SocksBehavior) -> SocksServer {
                     [5u8, 0, 0, 1, 127, 0, 0, 1, 0, 0]
                 } else {
                     [5u8, 5, 0, 1, 0, 0, 0, 0, 0, 0]
+                };
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &reply).await;
+            });
+        }
+    });
+    SocksServer {
+        addr,
+        hits,
+        targets,
+        shutdown,
+        handle,
+    }
+}
+
+pub async fn spawn_socks4_proxy(behavior: SocksBehavior) -> SocksServer {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let hits_clone = hits.clone();
+    let targets_clone = targets.clone();
+    let shutdown_clone = shutdown.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            if shutdown_clone.load(Ordering::SeqCst) {
+                break;
+            }
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await;
+            let Ok(Ok((mut stream, _))) = accepted else {
+                continue;
+            };
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let targets = targets_clone.clone();
+            tokio::spawn(async move {
+                let mut request = [0u8; 9];
+                if !read_exact(&mut stream, &mut request).await || request[0] != 4 {
+                    return;
+                }
+                let port = u16::from_be_bytes([request[2], request[3]]);
+                let ip = std::net::Ipv4Addr::new(request[4], request[5], request[6], request[7]);
+                targets.lock().unwrap().push((ip.to_string(), port));
+                if behavior == SocksBehavior::Close {
+                    return;
+                }
+                let reply = if behavior == SocksBehavior::Open {
+                    [0u8, 0x5a, 0, 0, 0, 0, 0, 0]
+                } else {
+                    [0u8, 0x5b, 0, 0, 0, 0, 0, 0]
                 };
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &reply).await;
             });

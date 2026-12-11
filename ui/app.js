@@ -2695,7 +2695,8 @@
       return `Combined results (${countLabel.format(availability?.working_count || 0)} working)`;
     }
     const list = (availability?.lists || []).find((item) => item.id === source);
-    return list ? `${list.filename} (${countLabel.format(list.working_count || 0)} working)` : "Saved list (not available)";
+    const warning = list?.negative_check_enabled === false ? " · no negative check" : "";
+    return list ? `${list.filename} (${countLabel.format(list.working_count || 0)} working)${warning}` : "Saved list (not available)";
   }
 
   function fillProxySourceOptions(select) {
@@ -2716,16 +2717,28 @@
 
   function selectedProxyWorkingCount(availability, source) {
     if (!availability) return 0;
-    if (source === "combined") return availability.working_count || 0;
+    if (source === "combined") {
+      return Math.max(0, (availability.working_count || 0) - (availability.unverified_count || 0));
+    }
     const list = (availability.lists || []).find((item) => item.id === source);
-    return list?.working_count || 0;
+    if (!list || list.negative_check_enabled === false) return 0;
+    return list.working_count || 0;
   }
 
   function proxyScanHintText(module, checked) {
     const availability = state.proxyAvailability;
     if (!availability) return "Loading the SOCKS proxy sources…";
+    if (settingsProxySource !== "combined") {
+      const list = (availability.lists || []).find((item) => item.id === settingsProxySource);
+      if (list?.negative_check_enabled === false) {
+        return "This list was checked without the negative proxy sanity check; its proxies will be ignored. Re-run the check with Negative check enabled.";
+      }
+    }
     const count = selectedProxyWorkingCount(availability, settingsProxySource);
     if (!count) {
+      if (settingsProxySource === "combined" && availability.unverified_count > 0) {
+        return "All working proxies in Combined results were checked without the negative proxy sanity check. Re-run those checks with Negative check enabled.";
+      }
       return settingsProxySource === "combined"
         ? "Combined results has no working proxies. Ask an administrator to run a check in Administration → SOCKS."
         : "This saved list has no working proxies. Choose another source or ask an administrator to run a check.";
@@ -2737,6 +2750,13 @@
       ? availability.checked_at
       : (availability.lists || []).find((item) => item.id === settingsProxySource)?.last_checked_at;
     if (checkedAt) text += ` Last checked ${displayTime(checkedAt)}.`;
+    if (settingsProxySource === "combined" && availability.unverified_count > 0) {
+      text += ` ${countLabel.format(availability.unverified_count)} ${availability.unverified_count === 1 ? "proxy" : "proxies"} from lists checked without Negative check will be ignored.`;
+    }
+    if (settingsProxySource !== "combined"
+      && (availability.lists || []).find((item) => item.id === settingsProxySource)?.negative_check_enabled === false) {
+      text += " This list was checked without Negative check; its proxies will be ignored. Re-run the check with Negative check enabled.";
+    }
     text += " Proxy attempts and Confirmations required are configured in the task settings below. Uncheck to connect directly from the worker IP.";
     if (checked && scanChoices.get(module.id)?.has("nmap.profile") && !availability.proxychains_configured) {
       text += " Nmap through SOCKS requires proxychains_path on the worker; configure it or use tcp.connect only.";

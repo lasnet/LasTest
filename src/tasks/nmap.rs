@@ -370,6 +370,7 @@ async fn run_proxied(
         "proxy_list_id": pool.source.list_id(),
         "proxy_count": pool.endpoints.len(),
         "proxy_pool_skipped": pool.skipped,
+        "proxy_unverified_skipped": pool.unverified_skipped,
         "proxy_attempts": attempts,
         "proxy_confirmations": confirmations,
         "confirmed_ports": confirmed_result,

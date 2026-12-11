@@ -68,6 +68,11 @@ async fn combined_socks_results_are_available_to_scan_submission_without_exposin
     assert_eq!(availability.body["proxychains_configured"], false);
     assert_eq!(availability.body["lists"].as_array().unwrap().len(), 1);
     assert_eq!(availability.body["lists"][0]["working_count"], 2);
+    assert_eq!(
+        availability.body["lists"][0]["negative_check_enabled"],
+        true
+    );
+    assert_eq!(availability.body["unverified_count"], 0);
     assert!(!availability.text.contains("127.0.0.1"));
     assert!(!availability.text.contains("1080"));
 

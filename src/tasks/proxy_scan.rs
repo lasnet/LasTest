@@ -90,6 +90,8 @@ pub(crate) struct ProxyPool {
     /// Number of proxies from the selected source excluded for this job by DNS
     /// or network policy.
     pub skipped: usize,
+    /// Proxies whose last check ran without the negative sanity check.
+    pub unverified_skipped: usize,
 }
 
 impl ProxyPool {
@@ -146,6 +148,29 @@ pub(crate) async fn load_pool(ctx: &TaskContext, source: &ProxySource) -> Result
         "The selected SOCKS source has no working proxies. Run a check in Administration → SOCKS first."
     );
 
+    let mut unverified_skipped = 0usize;
+    let available: Vec<_> = available
+        .into_iter()
+        .filter(|proxy| {
+            if proxy.negative_check_enabled {
+                true
+            } else {
+                unverified_skipped += 1;
+                false
+            }
+        })
+        .collect();
+    anyhow::ensure!(
+        !available.is_empty(),
+        "The selected SOCKS source contains only proxies checked without the negative sanity check. Re-run the check with Negative check enabled."
+    );
+    if unverified_skipped > 0 {
+        tracing::warn!(
+            count = unverified_skipped,
+            "SOCKS proxies checked without the negative sanity check were ignored"
+        );
+    }
+
     let dns = ctx.dns()?;
     let policy = ctx.config.network_policy();
     let mut endpoints = Vec::new();
@@ -187,5 +212,6 @@ pub(crate) async fn load_pool(ctx: &TaskContext, source: &ProxySource) -> Result
         source: source.clone(),
         endpoints,
         skipped,
+        unverified_skipped,
     })
 }

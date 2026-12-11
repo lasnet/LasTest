@@ -7,8 +7,9 @@ use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use support::{
-    encode_dns_name, make_job, save_combined_proxies, scope_rules, spawn_dns_server,
-    spawn_http_server, spawn_socks5_proxy, task_context, HttpResponse, SocksBehavior, TestEnv,
+    encode_dns_name, make_job, save_combined_proxies, save_combined_proxies_with_negative,
+    scope_rules, spawn_dns_server, spawn_http_server, spawn_socks4_proxy, spawn_socks5_proxy,
+    task_context, HttpResponse, SocksBehavior, TestEnv,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -518,6 +519,65 @@ async fn configurable_proxy_attempts_and_confirmations_are_used() {
     assert_eq!(outcome.result["confirmed_ports"][0]["attempts"], 1);
     assert_eq!(outcome.result["proxy_attempts"], 1);
     assert_eq!(outcome.result["proxy_confirmations"], 1);
+}
+
+#[tokio::test]
+async fn socks4_combined_proxies_use_the_validated_ip_and_respect_closed_ports() {
+    let env = TestEnv::new();
+    let open = spawn_socks4_proxy(SocksBehavior::Open).await;
+    let refused = spawn_socks4_proxy(SocksBehavior::Refused).await;
+    save_combined_proxies(
+        &env,
+        &[
+            (SocksProtocol::Socks4, open.addr.port()),
+            (SocksProtocol::Socks4, refused.addr.port()),
+        ],
+    );
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let ctx = task_context(&env, scope, "combined-socks4");
+    let job = make_job(
+        "tcp.connect",
+        json!({
+            "ips": ["203.0.113.10"],
+            "ports": [8443],
+            "use_combined_proxies": true,
+            "proxy_attempts": 2,
+            "proxy_confirmations": 1
+        }),
+    );
+    let outcome = network::run_tcp(&job, &ctx).await.unwrap();
+    assert_eq!(
+        outcome.result["confirmed_ports"].as_array().unwrap().len(),
+        1
+    );
+    let targets = open.targets.lock().unwrap();
+    assert_eq!(targets.as_slice(), &[("203.0.113.10".to_string(), 8443)]);
+}
+
+#[tokio::test]
+async fn proxies_checked_without_the_negative_sanity_check_are_not_trusted() {
+    let env = TestEnv::new();
+    let first = spawn_socks5_proxy(SocksBehavior::Open).await;
+    let second = spawn_socks5_proxy(SocksBehavior::Open).await;
+    save_combined_proxies_with_negative(
+        &env,
+        &[
+            (SocksProtocol::Socks5, first.addr.port()),
+            (SocksProtocol::Socks5, second.addr.port()),
+        ],
+        false,
+    );
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let ctx = task_context(&env, scope, "combined-unverified");
+    let job = make_job(
+        "tcp.connect",
+        json!({"ips": ["203.0.113.10"], "ports": [8443], "use_combined_proxies": true}),
+    );
+    let error = network::run_tcp(&job, &ctx).await.unwrap_err();
+    assert!(
+        error.to_string().contains("negative sanity check"),
+        "{error:#}"
+    );
 }
 
 #[tokio::test]

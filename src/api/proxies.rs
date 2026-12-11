@@ -94,6 +94,12 @@ pub async fn availability(
         .combined_proxy_results()
         .map_err(ApiError::internal)?;
     let working_count = combined.as_ref().map_or(0, Vec::len);
+    let unverified_count = combined.as_ref().map_or(0, |items| {
+        items
+            .iter()
+            .filter(|item| !item.negative_check_enabled)
+            .count()
+    });
     let checked_at = combined
         .as_ref()
         .and_then(|items| items.iter().map(|item| item.checked_at.as_str()).max())
@@ -103,12 +109,19 @@ pub async fn availability(
         .lists
         .iter()
         .map(|list| {
+            let negative_check_enabled = state
+                .db
+                .latest_proxy_check_for_list(&list.id)
+                .ok()
+                .flatten()
+                .map(|run| run.config.negative_check_enabled);
             json!({
                 "id": list.id,
                 "filename": list.filename,
                 "working_count": list.working_count.unwrap_or(0),
                 "last_checked_at": list.last_checked_at,
                 "status": list.check.as_ref().map(|check| check.status.clone()),
+                "negative_check_enabled": negative_check_enabled,
             })
         })
         .collect();
@@ -116,6 +129,7 @@ pub async fn availability(
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "working_count": working_count,
+            "unverified_count": unverified_count,
             "checked_at": checked_at,
             "proxychains_configured": state.config.proxychains_available(),
             "proxy_attempts": crate::tasks::proxy_scan::DEFAULT_ATTEMPTS,
