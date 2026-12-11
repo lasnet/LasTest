@@ -4,9 +4,11 @@ use super::{insert_audit, Db};
 use crate::domain::{new_id, now_rfc3339};
 use crate::net::socks::SocksProtocol;
 use anyhow::Result;
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+pub const MAX_PROXY_LISTS: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxyCandidate {
@@ -106,9 +108,46 @@ pub struct ProxyCheckRun {
     pub failed: Vec<FailedProxyResult>,
 }
 
+#[derive(Serialize)]
+pub struct ProxyCheckSummary {
+    pub id: String,
+    pub list_id: String,
+    pub status: String,
+    pub total: usize,
+    pub checked: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ProxyListSummary {
+    pub id: String,
+    pub filename: String,
+    pub uploaded_at: String,
+    pub total_lines: usize,
+    pub invalid_count: usize,
+    pub check: Option<ProxyCheckSummary>,
+    pub last_checked_at: Option<String>,
+    pub working_count: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct ProxyCatalog {
+    pub lists: Vec<ProxyListSummary>,
+    pub working_count: usize,
+    pub max_lists: usize,
+    pub config: ProxyCheckConfig,
+}
+
 pub enum SaveProxyListError {
     CheckRunning,
+    LimitReached,
     Other(anyhow::Error),
+}
+
+pub enum DeleteProxyListOutcome {
+    Deleted,
+    NotFound,
+    CheckRunning,
 }
 
 impl From<anyhow::Error> for SaveProxyListError {
@@ -129,6 +168,7 @@ impl From<serde_json::Error> for SaveProxyListError {
     }
 }
 
+#[derive(Debug)]
 pub enum StartProxyCheckError {
     NoList,
     EmptyList,
@@ -180,6 +220,35 @@ fn map_proxy_check(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProxyCheckRun> {
 const CHECK_COLUMNS: &str = "id, list_id, status, started_by, started_at, finished_at, updated_at,
     config, total, checked, alive_count, failed_count, error, alive, failed";
 
+fn find_proxy_list(conn: &Connection, list_id: Option<&str>) -> Result<Option<StoredProxyList>> {
+    let row = conn
+        .query_row(
+            "SELECT list_id, filename, uploaded_by, uploaded_at, total_lines,
+                    valid_count, invalid_count, entries, invalid_entries
+             FROM socks_proxy_lists
+             WHERE ?1 IS NULL OR list_id = ?1
+             ORDER BY rowid DESC LIMIT 1",
+            params![list_id],
+            |row| {
+                let entries_raw: String = row.get(7)?;
+                let invalid_raw: String = row.get(8)?;
+                Ok(StoredProxyList {
+                    id: row.get(0)?,
+                    filename: row.get(1)?,
+                    uploaded_by: row.get(2)?,
+                    uploaded_at: row.get(3)?,
+                    total_lines: row.get(4)?,
+                    valid_count: row.get(5)?,
+                    invalid_count: row.get(6)?,
+                    entries: serde_json::from_str(&entries_raw).unwrap_or_default(),
+                    invalid_entries: serde_json::from_str(&invalid_raw).unwrap_or_default(),
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
 impl Db {
     pub fn save_proxy_list(
         &self,
@@ -200,6 +269,13 @@ impl Db {
         if running.is_some() {
             return Err(SaveProxyListError::CheckRunning);
         }
+        let list_count: usize =
+            tx.query_row("SELECT COUNT(*) FROM socks_proxy_lists", [], |row| {
+                row.get(0)
+            })?;
+        if list_count >= MAX_PROXY_LISTS {
+            return Err(SaveProxyListError::LimitReached);
+        }
         let now = now_rfc3339();
         let list = StoredProxyList {
             id: new_id("pxl"),
@@ -213,20 +289,10 @@ impl Db {
             invalid_entries: invalid_entries.to_vec(),
         };
         tx.execute(
-            "INSERT INTO socks_proxy_list(
-                id, list_id, filename, uploaded_by, uploaded_at,
+            "INSERT INTO socks_proxy_lists(
+                list_id, filename, uploaded_by, uploaded_at,
                 total_lines, valid_count, invalid_count, entries, invalid_entries
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-                list_id = excluded.list_id,
-                filename = excluded.filename,
-                uploaded_by = excluded.uploaded_by,
-                uploaded_at = excluded.uploaded_at,
-                total_lines = excluded.total_lines,
-                valid_count = excluded.valid_count,
-                invalid_count = excluded.invalid_count,
-                entries = excluded.entries,
-                invalid_entries = excluded.invalid_entries",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 list.id,
                 list.filename,
@@ -256,64 +322,160 @@ impl Db {
     }
 
     pub fn get_proxy_list(&self) -> Result<Option<StoredProxyList>> {
-        let conn = self.connect()?;
-        let row = conn
+        find_proxy_list(&self.connect()?, None)
+    }
+
+    pub fn proxy_catalog(&self) -> Result<ProxyCatalog> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let lists = {
+            let mut stmt = tx.prepare(
+                "SELECT lists.list_id, lists.filename, lists.uploaded_at, lists.total_lines,
+                        lists.invalid_count, latest.id, latest.status, latest.total,
+                        latest.checked, latest.error, completed.finished_at, completed.alive_count
+                 FROM socks_proxy_lists AS lists
+                 LEFT JOIN socks_proxy_checks AS latest ON latest.rowid = (
+                     SELECT rowid FROM socks_proxy_checks WHERE list_id = lists.list_id
+                     ORDER BY started_at DESC, rowid DESC LIMIT 1
+                 )
+                 LEFT JOIN socks_proxy_checks AS completed ON completed.rowid = (
+                     SELECT rowid FROM socks_proxy_checks
+                     WHERE list_id = lists.list_id AND status = 'completed'
+                     ORDER BY started_at DESC, rowid DESC LIMIT 1
+                 )
+                 ORDER BY lists.rowid DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let list_id: String = row.get(0)?;
+                let check = match row.get::<_, Option<String>>(5)? {
+                    Some(id) => Some(ProxyCheckSummary {
+                        id,
+                        list_id: list_id.clone(),
+                        status: row.get(6)?,
+                        total: row.get(7)?,
+                        checked: row.get(8)?,
+                        error: row.get(9)?,
+                    }),
+                    None => None,
+                };
+                Ok(ProxyListSummary {
+                    id: list_id,
+                    filename: row.get(1)?,
+                    uploaded_at: row.get(2)?,
+                    total_lines: row.get(3)?,
+                    invalid_count: row.get(4)?,
+                    check,
+                    last_checked_at: row.get(10)?,
+                    working_count: row.get(11)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let working_count = tx.query_row(
+            "SELECT COUNT(*) FROM (
+                 SELECT protocol, host, port FROM socks_proxy_live_entries
+                 GROUP BY protocol, host, port
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        let config = tx
             .query_row(
-                "SELECT list_id, filename, uploaded_by, uploaded_at, total_lines,
-                        valid_count, invalid_count, entries, invalid_entries
-                 FROM socks_proxy_list WHERE id = 1",
+                "SELECT checks.config FROM socks_proxy_checks AS checks
+                 JOIN socks_proxy_lists AS lists ON lists.list_id = checks.list_id
+                 ORDER BY checks.rowid DESC LIMIT 1",
                 [],
-                |row| {
-                    let entries_raw: String = row.get(7)?;
-                    let invalid_raw: String = row.get(8)?;
-                    Ok(StoredProxyList {
-                        id: row.get(0)?,
-                        filename: row.get(1)?,
-                        uploaded_by: row.get(2)?,
-                        uploaded_at: row.get(3)?,
-                        total_lines: row.get::<_, i64>(4)?.max(0) as usize,
-                        valid_count: row.get::<_, i64>(5)?.max(0) as usize,
-                        invalid_count: row.get::<_, i64>(6)?.max(0) as usize,
-                        entries: serde_json::from_str(&entries_raw).unwrap_or_default(),
-                        invalid_entries: serde_json::from_str(&invalid_raw).unwrap_or_default(),
-                    })
-                },
+                |row| row.get::<_, String>(0),
             )
-            .optional()?;
-        Ok(row)
+            .optional()?
+            .map(|config| serde_json::from_str(&config))
+            .transpose()?
+            .unwrap_or_default();
+        tx.commit()?;
+        Ok(ProxyCatalog {
+            lists,
+            working_count,
+            max_lists: MAX_PROXY_LISTS,
+            config,
+        })
+    }
+
+    pub fn delete_proxy_list(&self, actor: &str, list_id: &str) -> Result<DeleteProxyListOutcome> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let running = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM socks_proxy_checks
+             WHERE list_id = ?1 AND status = 'running')",
+            params![list_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if running {
+            return Ok(DeleteProxyListOutcome::CheckRunning);
+        }
+        let deleted = tx.execute(
+            "DELETE FROM socks_proxy_lists WHERE list_id = ?1",
+            params![list_id],
+        )?;
+        if deleted == 0 {
+            return Ok(DeleteProxyListOutcome::NotFound);
+        }
+        tx.execute(
+            "DELETE FROM socks_proxy_checks WHERE list_id = ?1",
+            params![list_id],
+        )?;
+        insert_audit(
+            &tx,
+            actor,
+            "proxy_list.delete",
+            "proxy_list",
+            Some(list_id),
+            &json!({}),
+        )?;
+        tx.commit()?;
+        Ok(DeleteProxyListOutcome::Deleted)
+    }
+
+    pub fn combined_proxy_results(&self) -> Result<Option<Vec<AliveProxyResult>>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let completed = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM socks_proxy_checks AS checks
+             JOIN socks_proxy_lists AS lists ON lists.list_id = checks.list_id
+             WHERE checks.status = 'completed')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !completed {
+            return Ok(None);
+        }
+        let results = {
+            let mut stmt = tx.prepare(
+                "SELECT result FROM (
+                    SELECT result, protocol, host, port, ROW_NUMBER() OVER (
+                        PARTITION BY protocol, host, port ORDER BY checked_at DESC, list_id
+                    ) AS rank
+                    FROM socks_proxy_live_entries
+                 )
+                 WHERE rank = 1
+                 ORDER BY result ->> 'latency_ms', host, port, protocol",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?))
+                .collect::<Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(Some(results))
     }
 
     pub fn start_proxy_check(
         &self,
         actor: &str,
+        list_id: Option<&str>,
         config: &ProxyCheckConfig,
     ) -> std::result::Result<(StoredProxyList, ProxyCheckRun), StartProxyCheckError> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let list = tx
-            .query_row(
-                "SELECT list_id, filename, uploaded_by, uploaded_at, total_lines,
-                        valid_count, invalid_count, entries, invalid_entries
-                 FROM socks_proxy_list WHERE id = 1",
-                [],
-                |row| {
-                    let entries_raw: String = row.get(7)?;
-                    let invalid_raw: String = row.get(8)?;
-                    Ok(StoredProxyList {
-                        id: row.get(0)?,
-                        filename: row.get(1)?,
-                        uploaded_by: row.get(2)?,
-                        uploaded_at: row.get(3)?,
-                        total_lines: row.get::<_, i64>(4)?.max(0) as usize,
-                        valid_count: row.get::<_, i64>(5)?.max(0) as usize,
-                        invalid_count: row.get::<_, i64>(6)?.max(0) as usize,
-                        entries: serde_json::from_str(&entries_raw).unwrap_or_default(),
-                        invalid_entries: serde_json::from_str(&invalid_raw).unwrap_or_default(),
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(StartProxyCheckError::NoList)?;
+        let list = find_proxy_list(&tx, list_id)?.ok_or(StartProxyCheckError::NoList)?;
         if list.entries.is_empty() && list.invalid_entries.is_empty() {
             return Err(StartProxyCheckError::EmptyList);
         }
@@ -432,26 +594,46 @@ impl Db {
         failed: &[FailedProxyResult],
         error: Option<&str>,
     ) -> Result<()> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let alive_json = serde_json::to_string(alive)?;
         let now = now_rfc3339();
-        conn.execute(
-            "UPDATE socks_proxy_checks
+        let list_id = tx
+            .query_row(
+                "UPDATE socks_proxy_checks
              SET status = ?1, finished_at = ?2, updated_at = ?2,
                  checked = ?3, alive_count = ?4, failed_count = ?5,
                  alive = ?6, failed = ?7, error = ?8
-             WHERE id = ?9 AND status = 'running'",
-            params![
-                status,
-                now,
-                checked as i64,
-                alive.len() as i64,
-                failed.len() as i64,
-                serde_json::to_string(alive)?,
-                serde_json::to_string(failed)?,
-                error,
-                check_id,
-            ],
-        )?;
+             WHERE id = ?9 AND status = 'running' RETURNING list_id",
+                params![
+                    status,
+                    now,
+                    checked as i64,
+                    alive.len() as i64,
+                    failed.len() as i64,
+                    alive_json,
+                    serde_json::to_string(failed)?,
+                    error,
+                    check_id,
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if status == "completed" {
+            if let Some(list_id) = list_id {
+                tx.execute(
+                    "DELETE FROM socks_proxy_live_entries WHERE list_id = ?1",
+                    params![list_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO socks_proxy_live_entries(list_id, protocol, host, port, checked_at, result)
+                     SELECT ?1, value ->> 'type', value ->> 'host', value ->> 'port',
+                            value ->> 'checked_at', value FROM json_each(?2)",
+                    params![list_id, alive_json],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -19,13 +19,14 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/0001_init.sql")),
     (2, include_str!("../../migrations/0002_setup_code.sql")),
     (3, include_str!("../../migrations/0003_asset_discovery.sql")),
     (4, include_str!("../../migrations/0004_settings.sql")),
     (5, include_str!("../../migrations/0005_proxies.sql")),
+    (6, include_str!("../../migrations/0006_proxy_lists.sql")),
 ];
 
 #[derive(Clone, Debug)]

@@ -41,6 +41,7 @@
     proxies: null,
     proxyStatusError: "",
     proxyAction: "",
+    proxyDeleteList: null,
     view: "dashboard",
     assetsTab: "hosts",
     settingsTab: "general",
@@ -51,8 +52,8 @@
   const dateLabel = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" });
   const timeLabel = new Intl.DateTimeFormat("en-GB", { timeStyle: "medium", timeZone: "UTC" });
   const countLabel = new Intl.NumberFormat("en");
-  const dateColumns = new Set(["Time", "Finished", "Observed", "First seen", "Last seen", "Created", "Approved"]);
-  const numberColumns = new Set(["HTTP status", "Port", "Evaluated", "Findings", "Not applicable"]);
+  const dateColumns = new Set(["Time", "Finished", "Observed", "First seen", "Last seen", "Created", "Approved", "Last checked"]);
+  const numberColumns = new Set(["HTTP status", "Port", "Evaluated", "Findings", "Not applicable", "Entries", "Working"]);
   const wrapColumns = new Set(["URL", "Value", "Reason", "Title", "Asset", "Entity"]);
   const severityStyles = { critical: "bad", high: "bad", medium: "warn" };
   const assetMetrics = [["Hosts", "hosts"], ["IP addresses", "ips"], ["URLs", "urls"]];
@@ -267,13 +268,13 @@
     state.proxies = null;
     state.proxyStatusError = "";
     state.proxyAction = "";
+    state.proxyDeleteList = null;
     $("#proxy-upload-form").reset();
     $("#proxy-paste-form").reset();
     $("#proxy-paste-dialog").close();
-    $("#proxies-paste-error").textContent = "";
-    $("#proxies-status-error").textContent = "";
-    $("#proxies-error").textContent = "";
-    for (const id of ["list-summary", "metrics", "check-status"]) {
+    $("#proxy-delete-dialog").close();
+    $("#proxy-delete-description").textContent = "";
+    for (const id of ["paste-error", "status-error", "error", "upload-error", "export-error", "delete-error", "list-count", "lists", "working-count"]) {
       $(`#proxies-${id}`).replaceChildren();
     }
     $("#users-list").replaceChildren();
@@ -568,13 +569,12 @@
 
   function loadProxies(force = false) {
     if (state.proxyAction) return;
-    return loadResource("proxies", proxyEndpoint, (data) => {
+    return loadResource("proxies", `${proxyEndpoint}/lists`, (data) => {
       if (!state.proxies) {
-        const config = data.check?.config || data.defaults;
         for (const [key, id] of Object.entries(proxyFields)) {
           const field = $(`#proxies-${id}`);
-          if (field.type === "checkbox") field.checked = config[key];
-          else field.value = config[key];
+          if (field.type === "checkbox") field.checked = data.config[key];
+          else field.value = data.config[key];
         }
       }
       if (!state.proxyStatusError && sameContent(state.proxies, data)) return;
@@ -610,62 +610,98 @@
   }
 
   function updateProxyControls() {
-    const { list, check } = state.proxies || {};
-    const running = check?.status === "running";
+    const { lists = [], max_lists: maxLists, working_count: workingCount } = state.proxies || {};
+    const runningList = lists.find((list) => list.check?.status === "running");
     const busy = Boolean(state.proxyAction);
+    const full = lists.length >= maxLists;
     const file = $("#proxies-file");
-    file.disabled = busy || running;
+    file.disabled = busy || Boolean(runningList) || full;
     $("#proxies-upload-button").disabled = file.disabled || !file.files.length;
     $("#proxies-paste-button").disabled = file.disabled;
+    $("#proxies-list-limit").hidden = !full;
     if ($("#proxy-paste-dialog").open) updateProxyPasteControls(file.disabled);
-    $("#proxies-run-button").disabled = busy || running || !list;
-    $("#proxies-cancel-button").hidden = !running;
-    $("#proxies-cancel-button").disabled = busy;
-    for (const format of ["txt", "json"]) {
-      $(`#proxies-export-${format}`).disabled = busy || running || !check?.alive_count;
+    for (const button of $$("#proxies-lists [data-proxy-action]")) {
+      const { proxyAction, listId } = button.dataset;
+      button.disabled = busy || (proxyAction === "check" && Boolean(runningList))
+        || (proxyAction === "delete" && runningList?.id === listId);
     }
+    for (const format of ["txt", "json"]) {
+      $(`#proxies-export-${format}`).disabled = !workingCount;
+    }
+    $("#proxies-delete-cancel").disabled = state.proxyAction === "delete";
+    $("#proxies-delete-confirm").disabled = busy || Boolean(runningList && runningList.id === state.proxyDeleteList?.id);
     const negativeEnabled = $("#proxies-negative-check").checked;
     for (const id of Object.values(proxyFields)) {
-      $(`#proxies-${id}`).disabled = !state.proxies || busy || running || (!negativeEnabled && id.startsWith("closed-"));
+      $(`#proxies-${id}`).disabled = !state.proxies || busy || Boolean(runningList) || (!negativeEnabled && id.startsWith("closed-"));
+    }
+  }
+
+  function proxyListAction(list, action, label, className) {
+    const button = el("button", label, className);
+    button.type = "button";
+    button.dataset.listId = list.id;
+    button.dataset.proxyAction = action;
+    button.setAttribute("aria-label", `${label}: ${list.filename}`);
+    if (action === "delete") button.setAttribute("aria-haspopup", "dialog");
+    return button;
+  }
+
+  function proxyListCell(list, column) {
+    const check = list.check;
+    switch (column) {
+      case "List":
+        return append(el("div"), el("strong", list.filename),
+          append(el("div", null, "proxy-list-detail"), displayTime(list.uploaded_at)));
+      case "Entries":
+        return list.invalid_count
+          ? append(el("div"), el("span", countLabel.format(list.total_lines)),
+            el("span", `${countLabel.format(list.invalid_count)} invalid`, "proxy-list-detail"))
+          : countLabel.format(list.total_lines);
+      case "Working":
+        return list.working_count == null ? null : countLabel.format(list.working_count);
+      case "Last checked":
+        return list.last_checked_at;
+      case "Status": {
+        if (!check) return "Not checked";
+        const result = el("div");
+        result.appendChild(check.status === "completed" ? el("span", "Completed", "badge ok") : jobStatusBadge(check.status));
+        if (check.status === "running") {
+          result.appendChild(el("span", `${countLabel.format(check.checked)} / ${countLabel.format(check.total)} checked`, "proxy-list-detail"));
+        }
+        if (check.error) result.appendChild(el("span", check.error, "proxy-list-detail"));
+        return result;
+      }
+      case "Actions":
+        return append(el("div", null, "button-row"), check?.status === "running"
+          ? proxyListAction(list, "cancel", "Cancel check", "secondary")
+          : proxyListAction(list, "check", list.last_checked_at ? "Recheck" : "Run check", "secondary"),
+          proxyListAction(list, "delete", "Delete", "danger"));
     }
   }
 
   function renderProxies() {
-    const { list, check } = state.proxies || {};
-    updateProxyControls();
-    const summary = $("#proxies-list-summary");
-    if (list) {
-      summary.replaceChildren(el("strong", list.filename),
-        ` · ${countLabel.format(list.valid_count)} valid · ${countLabel.format(list.invalid_count)} invalid`);
-    } else {
-      summary.textContent = state.proxies ? "No list uploaded."
-        : state.proxyStatusError ? "" : "Loading SOCKS status…";
-    }
+    const { lists = [], max_lists: maxLists, working_count: workingCount } = state.proxies || {};
+    const container = $("#proxies-lists");
+    const focused = document.activeElement?.closest("#proxies-lists [data-proxy-action]")?.dataset;
+    const message = state.proxies ? "No lists saved." : "Loading SOCKS lists…";
+    container.replaceChildren(lists.length
+      ? table(["List", "Entries", "Working", "Last checked", "Status", "Actions"], lists, proxyListCell)
+      : el("p", state.proxyStatusError && !state.proxies ? "" : message, "empty"));
+    $("#proxies-list-count").textContent = maxLists ? `${lists.length} / ${maxLists} lists` : "";
+    $("#proxies-list-limit").textContent = "Delete a saved list to add another.";
     $("#proxies-status-error").textContent = state.proxyStatusError;
-
-    const metrics = $("#proxies-metrics");
-    const status = $("#proxies-check-status");
-    metrics.hidden = !check;
-    if (check) {
-      metrics.replaceChildren(
-        renderMetric("Entries", check.total, "info"), renderMetric("Checked", check.checked, "ips"),
-        renderMetric("Alive", check.alive_count, "low"), renderMetric("Failed", check.failed_count, "critical"),
-      );
-      status.replaceChildren(
-        el("span", check.status === "completed" ? "Completed" : jobStatusLabel(check.status),
-          `badge ${check.status === "completed" ? "ok" : statusClass(check.status)}`),
-      );
-      if (check.status === "running") {
-        status.appendChild(el("span", `${countLabel.format(check.checked)} of ${countLabel.format(check.total)} checked`));
-      }
-      if (check.error) status.appendChild(el("span", check.error, "muted"));
-    } else {
-      metrics.replaceChildren();
-      status.replaceChildren();
+    const working = $("#proxies-working-count");
+    working.replaceChildren(el("strong", countLabel.format(workingCount || 0)),
+      workingCount === 1 ? " working proxy" : " working proxies");
+    updateProxyControls();
+    if (focused) {
+      const replacement = [...container.querySelectorAll("[data-proxy-action]")].find((button) =>
+        button.dataset.listId === focused.listId && button.dataset.proxyAction === focused.proxyAction);
+      replacement?.focus({ preventScroll: true });
     }
   }
 
-  async function changeProxies(action, body, error = $("#proxies-error")) {
+  async function changeProxies(action, body, { error = $("#proxies-error"), listId } = {}) {
     const user = state.me;
     if (state.proxyAction || user?.role !== "admin") return;
     state.proxyAction = action;
@@ -673,15 +709,21 @@
     invalidateResources("proxies");
     updateProxyControls();
     try {
-      const payload = await body();
+      const payload = await body?.();
       if (user !== state.me) return;
-      const result = await api(`${proxyEndpoint}/${action}`, { method: "POST", body: payload });
+      const result = action === "delete"
+        ? await api(`${proxyEndpoint}/lists/${encodeURIComponent(listId)}`, { method: "DELETE" })
+        : await api(`${proxyEndpoint}/${action}`, { method: "POST", body: payload });
       if (user !== state.me) return;
       if (action === "upload") {
         $("#proxy-upload-form").reset();
-        state.proxies = { ...state.proxies, list: result.list, check: null };
+        const { id, filename, uploaded_at, total_lines, invalid_count } = result.list;
+        const list = { id, filename, uploaded_at, total_lines, invalid_count, check: null, last_checked_at: null, working_count: null };
+        state.proxies = { ...state.proxies, lists: [list, ...(state.proxies?.lists || [])] };
       } else if (action === "check") {
-        state.proxies = { ...state.proxies, check: result.check };
+        const { id, list_id, status, total, checked, error } = result.check;
+        state.proxies.lists = state.proxies.lists.map((list) => list.id === list_id
+          ? { ...list, check: { id, list_id, status, total, checked, error } } : list);
       }
       return true;
     } catch (err) {
@@ -785,7 +827,7 @@
       pollTimer = setTimeout(async () => {
         await refreshCurrent(true);
         schedulePoll(version);
-      }, state.proxies?.check?.status === "running" ? 1000 : dataMaxAge);
+      }, state.proxies?.lists.some((list) => list.check?.status === "running") ? 1000 : dataMaxAge);
       return;
     }
     if (!state.projectId) return;
@@ -1953,7 +1995,7 @@
       try { contents = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()); }
       catch { throw new Error("Choose a TXT file encoded as UTF-8."); }
       return { filename: file.name, contents };
-    });
+    }, { error: $("#proxies-upload-error") });
   });
 
   const proxyPasteDialog = $("#proxy-paste-dialog");
@@ -1974,15 +2016,15 @@
     event.preventDefault();
     if ($("#proxies-paste-save").disabled) return;
     const contents = $("#proxies-text").value;
-    const saved = await changeProxies("upload", () => ({ contents }), $("#proxies-paste-error"));
+    const saved = await changeProxies("upload", () => ({ contents }), { error: $("#proxies-paste-error") });
     if (saved) {
       event.target.reset();
       proxyPasteDialog.close();
     }
   });
 
-  $("#proxies-run-button").addEventListener("click", () => changeProxies("check", () => {
-    const options = {};
+  function proxyCheckOptions(listId) {
+    const options = { list_id: listId };
     const negativeEnabled = $("#proxies-negative-check").checked;
     for (const [key, id] of Object.entries(proxyFields)) {
       if (!negativeEnabled && id.startsWith("closed-")) continue;
@@ -1996,11 +2038,45 @@
       } else options[key] = field.type === "checkbox" ? field.checked : field.value.trim();
     }
     return options;
-  }));
-  $("#proxies-cancel-button").addEventListener("click", () => changeProxies("cancel", () => ({})));
+  }
+
+  const proxyDeleteDialog = $("#proxy-delete-dialog");
+  $("#proxies-lists").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-proxy-action]");
+    if (!button || button.disabled) return;
+    const { listId, proxyAction } = button.dataset;
+    const list = state.proxies.lists.find((item) => item.id === listId);
+    if (!list) return;
+    if (proxyAction === "check") {
+      changeProxies("check", () => proxyCheckOptions(listId));
+    } else if (proxyAction === "cancel") {
+      changeProxies("cancel", () => ({ check_id: list.check.id }));
+    } else if (proxyAction === "delete") {
+      state.proxyDeleteList = list;
+      $("#proxies-delete-error").textContent = "";
+      $("#proxy-delete-description").textContent = `Delete “${list.filename}” and its check history? The combined results will update.`;
+      proxyDeleteDialog.showModal();
+      updateProxyControls();
+    }
+  });
+  $("#proxies-delete-cancel").addEventListener("click", () => proxyDeleteDialog.close());
+  proxyDeleteDialog.addEventListener("cancel", (event) => {
+    if (state.proxyAction === "delete") event.preventDefault();
+  });
+  proxyDeleteDialog.addEventListener("close", () => { state.proxyDeleteList = null; });
+  $("#proxy-delete-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!state.proxyDeleteList || $("#proxies-delete-confirm").disabled) return;
+    const deleted = await changeProxies("delete", undefined, {
+      error: $("#proxies-delete-error"),
+      listId: state.proxyDeleteList.id,
+    });
+    if (deleted) proxyDeleteDialog.close();
+  });
+
   for (const format of ["txt", "json"]) {
     $(`#proxies-export-${format}`).addEventListener("click", async () => {
-      const error = $("#proxies-error");
+      const error = $("#proxies-export-error");
       error.textContent = "";
       try {
         const blob = await apiBytes(`${proxyEndpoint}/export/${format}`);

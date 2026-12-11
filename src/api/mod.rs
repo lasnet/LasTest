@@ -318,6 +318,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/users/{id}", axum::routing::patch(admin::update_user))
         .route("/api/audit", get(admin::audit))
         .route("/api/admin/proxies", get(proxies::status))
+        .route("/api/admin/proxies/lists", get(proxies::lists))
+        .route(
+            "/api/admin/proxies/lists/{id}",
+            axum::routing::delete(proxies::delete_list),
+        )
         .route(
             "/api/admin/proxies/upload",
             post(proxies::upload).layer(DefaultBodyLimit::max(

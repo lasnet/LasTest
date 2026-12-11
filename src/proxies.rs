@@ -344,6 +344,7 @@ pub async fn start_proxy_check(
     config: Config,
     checker: Arc<ProxyCheckerState>,
     actor: String,
+    list_id: Option<&str>,
     raw_check: ProxyCheckConfig,
 ) -> std::result::Result<ProxyCheckRun, StartCheckError> {
     let policy = config.network_policy();
@@ -383,7 +384,7 @@ pub async fn start_proxy_check(
     db.interrupt_orphaned_proxy_checks()
         .map_err(StartCheckError::Internal)?;
 
-    let (list, run) = match db.start_proxy_check(&actor, &check_config) {
+    let (list, run) = match db.start_proxy_check(&actor, list_id, &check_config) {
         Ok(started) => started,
         Err(StartProxyCheckError::NoList) => return Err(StartCheckError::NoList),
         Err(StartProxyCheckError::EmptyList) => return Err(StartCheckError::EmptyList),
@@ -492,30 +493,32 @@ async fn execute_proxy_check(
             .then_with(|| a.port.cmp(&b.port))
     });
 
-    let cancelled = *cancel.borrow();
-    let final_status = if cancelled { "cancelled" } else { "completed" };
-    let error = cancelled.then(|| "proxy check cancelled by administrator".to_string());
-    let _ = db.finish_proxy_check(
-        &check_id,
-        final_status,
-        checked,
-        &alive,
-        &failed,
-        error.as_deref(),
-    );
-    let _ = db.audit(
-        &actor,
-        "proxy_check.finish",
-        "proxy_check",
-        Some(&check_id),
-        &json!({
-            "status": final_status,
-            "total": total,
-            "checked": checked,
-            "alive": alive.len(),
-            "failed": failed.len(),
-        }),
-    );
+    let (final_status, error) = if *cancel.borrow() {
+        ("cancelled", Some("proxy check cancelled by administrator"))
+    } else if checked != total {
+        ("failed", Some("proxy check did not finish all entries"))
+    } else {
+        ("completed", None)
+    };
+    if let Err(error) =
+        db.finish_proxy_check(&check_id, final_status, checked, &alive, &failed, error)
+    {
+        tracing::error!(%check_id, %error, "Could not publish SOCKS check results");
+    } else {
+        let _ = db.audit(
+            &actor,
+            "proxy_check.finish",
+            "proxy_check",
+            Some(&check_id),
+            &json!({
+                "status": final_status,
+                "total": total,
+                "checked": checked,
+                "alive": alive.len(),
+                "failed": failed.len(),
+            }),
+        );
+    }
 
     let mut guard = checker.active.lock().await;
     if guard.as_ref().is_some_and(|item| item.check_id == check_id) {

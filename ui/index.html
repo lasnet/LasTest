@@ -177,7 +177,7 @@
         </div>
         <div class="view-heading" data-view-heading="proxies" hidden>
           <h1 id="proxies-title">SOCKS</h1>
-          <p>Upload or paste a list to check SOCKS4 and SOCKS5 proxies.</p>
+          <p>Check SOCKS4 and SOCKS5 lists and export working proxies.</p>
         </div>
         <div class="view-heading" data-view-heading="settings" hidden>
           <h1 id="settings-title">Settings</h1>
@@ -416,7 +416,7 @@
 
       <section data-view="proxies" class="view" hidden aria-labelledby="proxies-title">
         <section class="panel">
-          <h2>Proxy list</h2>
+          <h2>Add proxy list</h2>
           <form id="proxy-upload-form" novalidate>
             <div class="field">
               <label for="proxies-file">TXT file</label>
@@ -428,9 +428,8 @@
               <p id="proxies-file-hint" class="muted field-hint">UTF-8, up to 1 MiB. Use socks4://host:port or socks5://host:port. Plain host:port defaults to SOCKS5.</p>
             </div>
           </form>
-          <div id="proxies-list-summary" class="proxy-list-summary" aria-live="polite"></div>
-          <p id="proxies-status-error" class="error" role="status"></p>
-          <p id="proxies-error" class="error" role="alert"></p>
+          <p id="proxies-list-limit" class="muted field-hint" role="status" hidden></p>
+          <p id="proxies-upload-error" class="error" role="alert"></p>
           <details class="proxy-check-options">
             <summary>Health-check options</summary>
             <div class="scan-task-fields">
@@ -463,15 +462,26 @@
               </div>
             </div>
           </details>
-          <div class="button-row proxy-actions">
-            <button id="proxies-run-button" type="button" class="primary" disabled>Run check</button>
-            <button id="proxies-cancel-button" type="button" class="secondary" hidden>Cancel</button>
-            <button id="proxies-export-txt" type="button" class="secondary" disabled>Export alive TXT</button>
-            <button id="proxies-export-json" type="button" class="secondary" disabled>Export alive JSON</button>
-          </div>
         </section>
-        <div id="proxies-metrics" class="metrics" hidden></div>
-        <div id="proxies-check-status" class="proxy-status-bar" role="status"></div>
+        <section class="panel" aria-labelledby="proxy-lists-title">
+          <div class="panel-heading">
+            <h2 id="proxy-lists-title">Saved lists</h2>
+            <span id="proxies-list-count" class="muted"></span>
+          </div>
+          <p id="proxies-status-error" class="error" role="status"></p>
+          <p id="proxies-error" class="error" role="alert"></p>
+          <div id="proxies-lists"></div>
+        </section>
+        <section class="panel" aria-labelledby="proxy-export-title">
+          <h2 id="proxy-export-title">Combined results</h2>
+          <p id="proxies-working-count" role="status"></p>
+          <p class="muted">Based on the latest completed check for each saved list. Duplicate addresses using the same protocol are counted once.</p>
+          <div class="button-row">
+            <button id="proxies-export-txt" type="button" class="secondary" disabled>Export TXT</button>
+            <button id="proxies-export-json" type="button" class="secondary" disabled>Export JSON</button>
+          </div>
+          <p id="proxies-export-error" class="error" role="alert"></p>
+        </section>
       </section>
 
       <section data-view="settings" class="view" hidden aria-labelledby="settings-title">
@@ -536,6 +546,17 @@
       <div class="button-row">
         <button id="proxies-paste-cancel" type="button">Cancel</button>
         <button id="proxies-paste-save" type="submit" class="primary" disabled>Save list</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="proxy-delete-dialog" aria-labelledby="proxy-delete-title" aria-describedby="proxy-delete-description">
+    <form id="proxy-delete-form">
+      <h2 id="proxy-delete-title">Delete proxy list?</h2>
+      <p id="proxy-delete-description"></p>
+      <p id="proxies-delete-error" class="error" role="alert"></p>
+      <div class="button-row">
+        <button id="proxies-delete-cancel" type="button" autofocus>Cancel</button>
+        <button id="proxies-delete-confirm" type="submit" class="danger">Delete list</button>
       </div>
     </form>
   </dialog>

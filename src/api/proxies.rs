@@ -1,5 +1,8 @@
 use super::{authenticate, require, validate_origin, ApiError, ApiResult, AppState};
-use crate::db::proxies::{ProxyCheckConfig, SaveProxyListError, StoredProxyList};
+use crate::db::proxies::{
+    DeleteProxyListOutcome, ProxyCatalog, ProxyCheckConfig, SaveProxyListError, StoredProxyList,
+    MAX_PROXY_LISTS,
+};
 use crate::domain::Role;
 use crate::net::socks::SocksProtocol;
 use crate::proxies::{self, StartCheckError};
@@ -21,12 +24,19 @@ pub struct UploadProxyListBody {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunProxyCheckBody {
+    list_id: Option<String>,
     target_host: Option<String>,
     target_port: Option<u16>,
     timeout_seconds: Option<u64>,
     negative_check_enabled: Option<bool>,
     closed_target_host: Option<String>,
     closed_target_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelProxyCheckBody {
+    check_id: Option<String>,
 }
 
 fn list_summary(list: &StoredProxyList) -> Value {
@@ -73,6 +83,21 @@ pub async fn status(
     ))
 }
 
+pub async fn lists(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<([(header::HeaderName, &'static str); 1], Json<ProxyCatalog>)> {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Admin)?;
+    state
+        .proxy_checker
+        .recover_orphaned_checks(&state.db)
+        .await
+        .map_err(ApiError::internal)?;
+    let catalog = state.db.proxy_catalog().map_err(ApiError::internal)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(catalog)))
+}
+
 pub async fn upload(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -117,6 +142,12 @@ pub async fn upload(
                 "check_in_progress",
                 "Wait for the running SOCKS check to finish or cancel it before saving a new list",
             ),
+            SaveProxyListError::LimitReached => ApiError::conflict(
+                "proxy_list_limit",
+                format!(
+                    "Delete a saved list before adding another. The limit is {MAX_PROXY_LISTS}."
+                ),
+            ),
             SaveProxyListError::Other(err) => ApiError::internal(err),
         })?;
 
@@ -124,6 +155,33 @@ pub async fn upload(
         StatusCode::CREATED,
         Json(json!({ "list": list_summary(&list) })),
     ))
+}
+
+pub async fn delete_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(list_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Admin)?;
+    validate_origin(&Method::DELETE, &headers, Some(&session))?;
+    state
+        .proxy_checker
+        .recover_orphaned_checks(&state.db)
+        .await
+        .map_err(ApiError::internal)?;
+    match state
+        .db
+        .delete_proxy_list(&session.user.username, &list_id)
+        .map_err(ApiError::internal)?
+    {
+        DeleteProxyListOutcome::Deleted => Ok(StatusCode::NO_CONTENT),
+        DeleteProxyListOutcome::NotFound => Err(ApiError::not_found("SOCKS proxy list not found")),
+        DeleteProxyListOutcome::CheckRunning => Err(ApiError::conflict(
+            "check_in_progress",
+            "Cancel the check or wait for it to finish before deleting this list",
+        )),
+    }
 }
 
 pub async fn check(
@@ -157,11 +215,15 @@ pub async fn check(
         (*state.config).clone(),
         state.proxy_checker.clone(),
         session.user.username.clone(),
+        payload.list_id.as_deref(),
         check_config,
     )
     .await
     .map_err(|error| match error {
         StartCheckError::InvalidConfig(msg) => ApiError::bad_request("invalid_params", msg),
+        StartCheckError::NoList if payload.list_id.is_some() => {
+            ApiError::not_found("SOCKS proxy list not found")
+        }
         StartCheckError::NoList => ApiError::bad_request(
             "no_proxy_list",
             "Upload a TXT file or paste a proxy list before running the check",
@@ -181,12 +243,14 @@ pub async fn check(
 pub async fn cancel(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    body: Option<Json<CancelProxyCheckBody>>,
 ) -> ApiResult<Json<Value>> {
     let session = authenticate(&state, &headers)?;
     require(&session, Role::Admin)?;
     validate_origin(&Method::POST, &headers, Some(&session))?;
 
-    let cancelled = state.proxy_checker.cancel(None).await;
+    let check_id = body.as_ref().and_then(|body| body.check_id.as_deref());
+    let cancelled = state.proxy_checker.cancel(check_id).await;
     if let Some(check_id) = &cancelled {
         state
             .db
@@ -222,20 +286,15 @@ pub async fn export(
             ))
         }
     };
-    let list = state
+    let alive = state
         .db
-        .get_proxy_list()
+        .combined_proxy_results()
         .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::not_found("no SOCKS proxy list saved"))?;
-    let run = state
-        .db
-        .latest_proxy_check_for_list(&list.id)
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::conflict("check_not_run", "run a SOCKS check first"))?;
+        .ok_or_else(|| ApiError::conflict("check_not_run", "Complete a SOCKS check first"))?;
 
     let body = if format == "txt" {
         let mut text = String::new();
-        for item in &run.alive {
+        for item in &alive {
             if item.proxy_type == SocksProtocol::Socks4 {
                 text.push_str("socks4://");
             }
@@ -247,7 +306,7 @@ pub async fn export(
         }
         text.into_bytes()
     } else {
-        let mut data = serde_json::to_vec_pretty(&run.alive).map_err(ApiError::internal)?;
+        let mut data = serde_json::to_vec_pretty(&alive).map_err(ApiError::internal)?;
         data.push(b'\n');
         data
     };
@@ -257,9 +316,9 @@ pub async fn export(
         .audit(
             &session.user.username,
             "proxy_list.export",
-            "proxy_check",
-            Some(&run.id),
-            &json!({"format": format, "alive_count": run.alive.len()}),
+            "proxy_catalog",
+            None,
+            &json!({"format": format, "alive_count": alive.len()}),
         )
         .map_err(ApiError::internal)?;
 
