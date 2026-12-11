@@ -148,6 +148,11 @@ async fn cli_doctor_bootstrap_workflow_persistence_and_import_smoke() {
     let js = reqwest::get(&app_url).await.unwrap();
     assert_eq!(js.headers()["cache-control"], "public, no-cache");
     let etag = js.headers()["etag"].clone();
+    let app_version = etag.to_str().unwrap().trim_matches('"');
+    assert!(html.contains(&format!("/app.js?v={app_version}\"")));
+    let css = reqwest::get(format!("{base}/styles.css")).await.unwrap();
+    let css_version = css.headers()["etag"].to_str().unwrap().trim_matches('"');
+    assert!(html.contains(&format!("/styles.css?v={css_version}\"")));
     let js = js.text().await.unwrap();
     assert!(js.contains("/api/auth/login"));
     assert!(!js.contains("mock data"));

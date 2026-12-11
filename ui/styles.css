@@ -390,8 +390,13 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .wordlist-form > button { justify-self: start; }
 #settings-wordlists td:last-child, #settings-wordlists th:last-child { text-align: right; font-variant-numeric: tabular-nums; }
 #provider-key-form .button-row { margin-top: 0; }
-.proxy-upload-form .wordlist-fields { align-items: center; }
-.proxy-upload-form .field { margin-bottom: 0; }
+.proxy-upload-actions { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; max-width: 38rem; }
+.proxy-upload-actions input { flex: 1 1 13rem; width: auto; }
+#proxy-paste-dialog { width: min(36rem, calc(100vw - 24px)); }
+#proxy-paste-title { margin-bottom: 0; }
+#proxy-paste-form .button-row { margin-top: 0; }
+#proxies-paste-count { font-variant-numeric: tabular-nums; }
+#proxies-paste-count.over-limit { color: var(--danger); }
 .proxy-list-summary { margin: 12px 0; }
 .proxy-check-options { margin: 12px 0; }
 .proxy-check-options > summary { cursor: pointer; font-weight: 500; color: var(--muted); }

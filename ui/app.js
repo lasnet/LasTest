@@ -39,6 +39,7 @@
     audit: null,
     settingsProviders: null,
     proxies: null,
+    proxyStatusError: "",
     proxyAction: "",
     view: "dashboard",
     assetsTab: "hosts",
@@ -264,8 +265,13 @@
     state.maxDnsWordlistBytes = 1024 * 1024;
     state.users = state.audit = state.settingsProviders = null;
     state.proxies = null;
+    state.proxyStatusError = "";
     state.proxyAction = "";
     $("#proxy-upload-form").reset();
+    $("#proxy-paste-form").reset();
+    $("#proxy-paste-dialog").close();
+    $("#proxies-paste-error").textContent = "";
+    $("#proxies-status-error").textContent = "";
     $("#proxies-error").textContent = "";
     for (const id of ["list-summary", "metrics", "check-status", "alive", "failed"]) {
       $(`#proxies-${id}`).replaceChildren();
@@ -550,6 +556,7 @@
   }
 
   const proxyEndpoint = "/api/admin/proxies";
+  const maxPastedProxies = 5000;
   const proxyFields = {
     target_host: "target-host",
     target_port: "target-port",
@@ -570,19 +577,47 @@
           else field.value = config[key];
         }
       }
-      if (sameContent(state.proxies, data)) return;
+      if (!state.proxyStatusError && sameContent(state.proxies, data)) return;
+      state.proxyStatusError = "";
       state.proxies = data;
       markForRender(renderProxies);
-    }, { force });
+    }, {
+      force,
+      onError(error) {
+        const message = `Could not load SOCKS5 status. ${error.message}. Use Refresh to try again.`;
+        if (message === state.proxyStatusError) return;
+        state.proxyStatusError = message;
+        markForRender(renderProxies);
+      },
+    });
+  }
+
+  function updateProxyPasteControls(blocked) {
+    const text = $("#proxies-text");
+    const entries = text.value.split("\n").filter((line) => {
+      const value = line.trim();
+      return value && !value.startsWith("#");
+    }).length;
+    const overLimit = entries > maxPastedProxies;
+    const count = $("#proxies-paste-count");
+    const label = `${countLabel.format(entries)} / ${countLabel.format(maxPastedProxies)} entries`;
+    if (count.textContent !== label) count.textContent = label;
+    count.classList.toggle("over-limit", overLimit);
+    text.setAttribute("aria-invalid", String(overLimit));
+    text.disabled = blocked;
+    $("#proxies-paste-save").disabled = blocked || !entries || overLimit;
+    $("#proxies-paste-cancel").disabled = state.proxyAction === "upload";
   }
 
   function updateProxyControls() {
     const { list, check } = state.proxies || {};
     const running = check?.status === "running";
-    const busy = Boolean(state.proxyAction) || !state.proxies;
+    const busy = Boolean(state.proxyAction);
     const file = $("#proxies-file");
     file.disabled = busy || running;
     $("#proxies-upload-button").disabled = file.disabled || !file.files.length;
+    $("#proxies-paste-button").disabled = file.disabled;
+    if ($("#proxy-paste-dialog").open) updateProxyPasteControls(file.disabled);
     $("#proxies-run-button").disabled = busy || running || !list;
     $("#proxies-cancel-button").hidden = !running;
     $("#proxies-cancel-button").disabled = busy;
@@ -591,7 +626,7 @@
     }
     const negativeEnabled = $("#proxies-negative-check").checked;
     for (const id of Object.values(proxyFields)) {
-      $(`#proxies-${id}`).disabled = busy || running || (!negativeEnabled && id.startsWith("closed-"));
+      $(`#proxies-${id}`).disabled = !state.proxies || busy || running || (!negativeEnabled && id.startsWith("closed-"));
     }
   }
 
@@ -609,8 +644,10 @@
       summary.replaceChildren(el("strong", list.filename),
         ` · ${countLabel.format(list.valid_count)} valid · ${countLabel.format(list.invalid_count)} invalid`);
     } else {
-      summary.textContent = state.proxies ? "No list uploaded." : "Loading SOCKS5 status…";
+      summary.textContent = state.proxies ? "No list uploaded."
+        : state.proxyStatusError ? "" : "Loading SOCKS5 status…";
     }
+    $("#proxies-status-error").textContent = state.proxyStatusError;
 
     const metrics = $("#proxies-metrics");
     const status = $("#proxies-check-status");
@@ -647,11 +684,10 @@
       : el("p", "No failed results or invalid entries.", "empty"));
   }
 
-  async function changeProxies(action, body) {
+  async function changeProxies(action, body, error = $("#proxies-error")) {
     const user = state.me;
     if (state.proxyAction || user?.role !== "admin") return;
     state.proxyAction = action;
-    const error = $("#proxies-error");
     error.textContent = "";
     invalidateResources("proxies");
     updateProxyControls();
@@ -666,13 +702,14 @@
       } else if (action === "check") {
         state.proxies = { ...state.proxies, check: result.check };
       }
+      return true;
     } catch (err) {
       if (user === state.me) error.textContent = err.message;
     } finally {
       if (user === state.me) {
         state.proxyAction = "";
         markForRender(renderProxies);
-        if (state.view === "proxies") await refreshAndPoll(true);
+        if (state.view === "proxies") void refreshAndPoll(true);
       }
     }
   }
@@ -1920,7 +1957,9 @@
     }
   });
 
-  $("#proxies-file").addEventListener("change", updateProxyControls);
+  for (const event of ["input", "change"]) {
+    $("#proxies-file").addEventListener(event, updateProxyControls);
+  }
   $("#proxies-negative-check").addEventListener("change", updateProxyControls);
   $("#proxy-upload-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1934,6 +1973,31 @@
       catch { throw new Error("Choose a TXT file encoded as UTF-8."); }
       return { filename: file.name, contents };
     });
+  });
+
+  const proxyPasteDialog = $("#proxy-paste-dialog");
+  $("#proxies-paste-button").addEventListener("click", () => {
+    $("#proxies-paste-error").textContent = "";
+    proxyPasteDialog.showModal();
+    updateProxyControls();
+  });
+  $("#proxies-text").addEventListener("input", () => {
+    $("#proxies-paste-error").textContent = "";
+    updateProxyControls();
+  });
+  $("#proxies-paste-cancel").addEventListener("click", () => proxyPasteDialog.close());
+  proxyPasteDialog.addEventListener("cancel", (event) => {
+    if (state.proxyAction === "upload") event.preventDefault();
+  });
+  $("#proxy-paste-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if ($("#proxies-paste-save").disabled) return;
+    const contents = $("#proxies-text").value;
+    const saved = await changeProxies("upload", () => ({ contents }), $("#proxies-paste-error"));
+    if (saved) {
+      event.target.reset();
+      proxyPasteDialog.close();
+    }
   });
 
   $("#proxies-run-button").addEventListener("click", () => changeProxies("check", () => {

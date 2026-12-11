@@ -9,6 +9,58 @@ use std::sync::Arc;
 use support::{call, spawn_http_server, HttpResponse, TestEnv};
 
 #[tokio::test]
+async fn pasted_socks5_list_limits_input_before_deduplication() {
+    let env = TestEnv::new();
+    let cookie = env.login_web().await;
+    let headers = [
+        ("Host", "localhost"),
+        ("Origin", "http://localhost"),
+        ("Cookie", &cookie),
+    ];
+    let upload = "/api/admin/proxies/upload";
+    let contents = format!(
+        "# local fixture\r\n\r\n{}",
+        "127.0.0.1:1080\r\n".repeat(5000)
+    );
+    let saved = call(
+        &env.app,
+        Method::POST,
+        upload,
+        Some(json!({"contents": contents})),
+        &headers,
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::CREATED, "{}", saved.text);
+    assert_eq!(saved.body["list"]["filename"], "Pasted list");
+    assert_eq!(saved.body["list"]["valid_count"], 1);
+
+    let oversized = contents + "127.0.0.1:1080\r\n";
+    let rejected = call(
+        &env.app,
+        Method::POST,
+        upload,
+        Some(json!({"contents": oversized})),
+        &headers,
+    )
+    .await;
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rejected.body["error"]["code"], "invalid_proxy_list");
+    let status = call(&env.app, Method::GET, "/api/admin/proxies", None, &headers).await;
+    assert_eq!(status.body["list"]["id"], saved.body["list"]["id"]);
+
+    let file = call(
+        &env.app,
+        Method::POST,
+        upload,
+        Some(json!({"filename": "fixture.txt", "contents": oversized})),
+        &headers,
+    )
+    .await;
+    assert_eq!(file.status, StatusCode::CREATED, "{}", file.text);
+    assert_eq!(file.body["list"]["valid_count"], 1);
+}
+
+#[tokio::test]
 async fn socks5_list_validation_reports_rejected_entries_without_network_access() {
     let env = TestEnv::new();
     let cookie = env.login_web().await;

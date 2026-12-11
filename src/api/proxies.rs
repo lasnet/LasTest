@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadProxyListBody {
-    filename: String,
+    filename: Option<String>,
     contents: String,
 }
 
@@ -81,19 +81,25 @@ pub async fn upload(
     require(&session, Role::Admin)?;
     validate_origin(&Method::POST, &headers, Some(&session))?;
 
-    let filename = body.filename.trim();
-    if filename.is_empty()
-        || filename.chars().count() > 120
-        || filename.chars().any(char::is_control)
-        || filename.contains(['/', '\\'])
-        || !filename.to_ascii_lowercase().ends_with(".txt")
-    {
-        return Err(ApiError::bad_request(
-            "invalid_filename",
-            "Choose a .txt filename up to 120 characters",
-        ));
-    }
-    let (entries, invalid) = proxies::parse_proxy_list(&body.contents)
+    let pasted = body.filename.is_none();
+    let filename = match body.filename.as_deref().map(str::trim) {
+        None => "Pasted list",
+        Some(filename)
+            if filename.chars().count() <= 120
+                && !filename.chars().any(char::is_control)
+                && !filename.contains(['/', '\\'])
+                && filename.to_ascii_lowercase().ends_with(".txt") =>
+        {
+            filename
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "invalid_filename",
+                "Choose a .txt filename up to 120 characters",
+            ));
+        }
+    };
+    let (entries, invalid) = proxies::parse_proxy_list(&body.contents, pasted)
         .map_err(|error| ApiError::bad_request("invalid_proxy_list", error.to_string()))?;
 
     state

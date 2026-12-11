@@ -119,23 +119,32 @@ pub fn parse_proxy_line(line: &str) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
-pub fn parse_proxy_list(contents: &str) -> Result<(Vec<ProxyCandidate>, Vec<InvalidProxyEntry>)> {
+pub fn parse_proxy_list(
+    contents: &str,
+    count_duplicate_lines: bool,
+) -> Result<(Vec<ProxyCandidate>, Vec<InvalidProxyEntry>)> {
     anyhow::ensure!(
         contents.len() <= MAX_PROXY_LIST_BYTES,
-        "TXT file must be at most 1 MiB"
+        "Proxy list must be at most 1 MiB"
     );
-    let contents = contents.trim_start_matches('\u{feff}');
+    let lines = contents
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .enumerate()
+        .map(|(index, line)| (index + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
+    if count_duplicate_lines {
+        anyhow::ensure!(
+            lines.clone().nth(MAX_PROXY_ENTRIES).is_none(),
+            "Pasted list exceeds the {MAX_PROXY_ENTRIES} entry limit"
+        );
+    }
     let mut entries = Vec::new();
     let mut invalid = Vec::new();
     let mut seen = HashSet::new();
     let mut next_id = 1usize;
 
-    for (index, raw_line) in contents.lines().enumerate() {
-        let line_no = index + 1;
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for (line_no, line) in lines {
         match parse_proxy_line(line) {
             Ok((host, port)) => {
                 if seen.insert((host.clone(), port)) {

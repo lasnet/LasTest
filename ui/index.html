@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LasTest</title>
   <script src="/theme.js"></script>
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles.css?v=__STYLES_VERSION__">
 </head>
 <body>
   <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -177,7 +177,7 @@
         </div>
         <div class="view-heading" data-view-heading="proxies" hidden>
           <h1 id="proxies-title">SOCKS5</h1>
-          <p>Upload a SOCKS5 proxy list (.txt) and verify working proxies.</p>
+          <p>Upload or paste a SOCKS5 proxy list to check which proxies work.</p>
         </div>
         <div class="view-heading" data-view-heading="settings" hidden>
           <h1 id="settings-title">Settings</h1>
@@ -417,17 +417,20 @@
       <section data-view="proxies" class="view" hidden aria-labelledby="proxies-title">
         <section class="panel">
           <h2>SOCKS5 list</h2>
-          <form id="proxy-upload-form" class="proxy-upload-form" novalidate>
-            <div class="wordlist-fields">
-              <div class="field">
-                <label for="proxies-file">TXT file</label>
+          <form id="proxy-upload-form" novalidate>
+            <div class="field">
+              <label for="proxies-file">TXT file</label>
+              <div class="proxy-upload-actions">
                 <input id="proxies-file" type="file" accept=".txt,text/plain" required aria-describedby="proxies-file-hint">
-                <p id="proxies-file-hint" class="muted field-hint">UTF-8 text, one host:port per line (# comments ignored). Up to 1 MiB.</p>
+                <button id="proxies-upload-button" type="submit" class="secondary" disabled>Upload TXT</button>
+                <button id="proxies-paste-button" type="button" class="secondary" aria-haspopup="dialog">Paste list</button>
               </div>
-              <button id="proxies-upload-button" type="submit" class="secondary" disabled>Upload TXT</button>
+              <p id="proxies-file-hint" class="muted field-hint">UTF-8, one host:port per line. Up to 1 MiB.</p>
             </div>
           </form>
           <div id="proxies-list-summary" class="proxy-list-summary" aria-live="polite"></div>
+          <p id="proxies-status-error" class="error" role="status"></p>
+          <p id="proxies-error" class="error" role="alert"></p>
           <details class="proxy-check-options">
             <summary>Health-check options</summary>
             <div class="scan-task-fields">
@@ -466,7 +469,6 @@
             <button id="proxies-export-txt" type="button" class="secondary" disabled>Export alive TXT</button>
             <button id="proxies-export-json" type="button" class="secondary" disabled>Export alive JSON</button>
           </div>
-          <p id="proxies-error" class="error" role="alert"></p>
         </section>
         <div id="proxies-metrics" class="metrics" hidden></div>
         <div id="proxies-check-status" class="proxy-status-bar" role="status"></div>
@@ -528,6 +530,23 @@
     </main>
   </div>
 
+  <dialog id="proxy-paste-dialog" aria-labelledby="proxy-paste-title">
+    <form id="proxy-paste-form">
+      <h2 id="proxy-paste-title">Paste SOCKS5 list</h2>
+      <div class="field">
+        <label for="proxies-text">Proxy addresses</label>
+        <textarea id="proxies-text" rows="8" spellcheck="false" autocapitalize="off"
+          aria-describedby="proxies-paste-hint proxies-paste-count" autofocus></textarea>
+        <p id="proxies-paste-hint" class="muted field-hint">One host:port per line. Blank lines and # comments are ignored.</p>
+        <p id="proxies-paste-count" class="muted field-hint" role="status"></p>
+      </div>
+      <p id="proxies-paste-error" class="error" role="alert"></p>
+      <div class="button-row">
+        <button id="proxies-paste-cancel" type="button">Cancel</button>
+        <button id="proxies-paste-save" type="submit" class="primary" disabled>Save list</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="provider-key-dialog" aria-labelledby="provider-key-title">
     <form id="provider-key-form">
       <h2 id="provider-key-title"></h2>
@@ -613,6 +632,6 @@
     <p id="asset-detail-error" class="error" role="alert"></p>
   </dialog>
   <div id="notice" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
-  <script src="/app.js" defer></script>
+  <script src="/app.js?v=__APP_JS_VERSION__" defer></script>
 </body>
 </html>

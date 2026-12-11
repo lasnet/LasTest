@@ -14,6 +14,8 @@ const THEME_JS: &str = include_str!("../../ui/theme.js");
 const STYLES: &str = include_str!("../../ui/styles.css");
 const INSTRUMENT_SANS: &[u8] = include_bytes!("../../ui/fonts/instrument-sans.woff2");
 const FONT_LICENSE: &str = include_str!("../../ui/fonts/OFL.txt");
+static APP_JS_ETAG: OnceLock<String> = OnceLock::new();
+static STYLES_ETAG: OnceLock<String> = OnceLock::new();
 
 fn security_headers(response: &mut Response) {
     let headers = response.headers_mut();
@@ -30,18 +32,29 @@ fn security_headers(response: &mut Response) {
 }
 
 pub async fn index() -> Response {
-    let mut response = Html(INDEX).into_response();
+    static VERSIONED_INDEX: OnceLock<String> = OnceLock::new();
+    let index = VERSIONED_INDEX.get_or_init(|| {
+        INDEX
+            .replace(
+                "__APP_JS_VERSION__",
+                asset_etag(APP_JS.as_bytes(), &APP_JS_ETAG).trim_matches('"'),
+            )
+            .replace(
+                "__STYLES_VERSION__",
+                asset_etag(STYLES.as_bytes(), &STYLES_ETAG).trim_matches('"'),
+            )
+    });
+    let mut response = Html(index.as_str()).into_response();
     security_headers(&mut response);
     response
 }
 
 pub async fn app_js(headers: HeaderMap) -> Response {
-    static ETAG: OnceLock<String> = OnceLock::new();
     static_asset(
         &headers,
         APP_JS.as_bytes(),
         "application/javascript; charset=utf-8",
-        &ETAG,
+        &APP_JS_ETAG,
     )
 }
 
@@ -56,12 +69,11 @@ pub async fn theme_js(headers: HeaderMap) -> Response {
 }
 
 pub async fn styles(headers: HeaderMap) -> Response {
-    static ETAG: OnceLock<String> = OnceLock::new();
     static_asset(
         &headers,
         STYLES.as_bytes(),
         "text/css; charset=utf-8",
-        &ETAG,
+        &STYLES_ETAG,
     )
 }
 
@@ -70,13 +82,17 @@ pub async fn instrument_sans(headers: HeaderMap) -> Response {
     static_asset(&headers, INSTRUMENT_SANS, "font/woff2", &ETAG)
 }
 
+fn asset_etag<'a>(body: &[u8], etag: &'a OnceLock<String>) -> &'a str {
+    etag.get_or_init(|| format!("\"{:x}\"", Sha256::digest(body)))
+}
+
 fn static_asset(
     request_headers: &HeaderMap,
     body: &'static [u8],
     content_type: &'static str,
     etag: &OnceLock<String>,
 ) -> Response {
-    let etag = etag.get_or_init(|| format!("\"{:x}\"", Sha256::digest(body)));
+    let etag = asset_etag(body, etag);
     let matches = request_headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
