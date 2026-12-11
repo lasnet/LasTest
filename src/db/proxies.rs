@@ -1,7 +1,8 @@
-//! SQLite persistence for uploaded SOCKS5 proxy lists and health-check runs.
+//! SQLite persistence for uploaded SOCKS proxy lists and health-check runs.
 
 use super::{insert_audit, Db};
 use crate::domain::{new_id, now_rfc3339};
+use crate::net::socks::SocksProtocol;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use serde_json::json;
 pub struct ProxyCandidate {
     pub id: String,
     #[serde(rename = "type")]
-    pub proxy_type: String,
+    pub proxy_type: SocksProtocol,
     pub host: String,
     pub port: u16,
 }
@@ -64,7 +65,7 @@ impl Default for ProxyCheckConfig {
 pub struct AliveProxyResult {
     pub id: String,
     #[serde(rename = "type")]
-    pub proxy_type: String,
+    pub proxy_type: SocksProtocol,
     pub host: String,
     pub port: u16,
     pub latency_ms: u64,
@@ -77,7 +78,7 @@ pub struct AliveProxyResult {
 pub struct FailedProxyResult {
     pub id: String,
     #[serde(rename = "type")]
-    pub proxy_type: String,
+    pub proxy_type: SocksProtocol,
     pub host: String,
     pub port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -332,7 +333,7 @@ impl Db {
             .iter()
             .map(|entry| FailedProxyResult {
                 id: entry.id.clone(),
-                proxy_type: "socks5".to_string(),
+                proxy_type: SocksProtocol::Socks5,
                 host: String::new(),
                 port: 0,
                 source_line: Some(entry.source_line.clone()),

@@ -273,7 +273,7 @@
     $("#proxies-paste-error").textContent = "";
     $("#proxies-status-error").textContent = "";
     $("#proxies-error").textContent = "";
-    for (const id of ["list-summary", "metrics", "check-status", "alive", "failed"]) {
+    for (const id of ["list-summary", "metrics", "check-status"]) {
       $(`#proxies-${id}`).replaceChildren();
     }
     $("#users-list").replaceChildren();
@@ -584,7 +584,7 @@
     }, {
       force,
       onError(error) {
-        const message = `Could not load SOCKS5 status. ${error.message}. Use Refresh to try again.`;
+        const message = `Could not load SOCKS status. ${error.message}. Use Refresh to try again.`;
         if (message === state.proxyStatusError) return;
         state.proxyStatusError = message;
         markForRender(renderProxies);
@@ -630,12 +630,6 @@
     }
   }
 
-  function proxyAddress(row) {
-    if (row.source_line !== undefined) return row.source_line;
-    const host = row.host.includes(":") ? `[${row.host}]` : row.host;
-    return `${host}:${row.port}`;
-  }
-
   function renderProxies() {
     const { list, check } = state.proxies || {};
     updateProxyControls();
@@ -645,14 +639,12 @@
         ` · ${countLabel.format(list.valid_count)} valid · ${countLabel.format(list.invalid_count)} invalid`);
     } else {
       summary.textContent = state.proxies ? "No list uploaded."
-        : state.proxyStatusError ? "" : "Loading SOCKS5 status…";
+        : state.proxyStatusError ? "" : "Loading SOCKS status…";
     }
     $("#proxies-status-error").textContent = state.proxyStatusError;
 
     const metrics = $("#proxies-metrics");
     const status = $("#proxies-check-status");
-    const alive = $("#proxies-alive");
-    const failed = $("#proxies-failed");
     metrics.hidden = !check;
     if (check) {
       metrics.replaceChildren(
@@ -671,17 +663,6 @@
       metrics.replaceChildren();
       status.replaceChildren();
     }
-
-    const aliveRows = check?.alive || [];
-    const failedRows = check?.failed || list?.invalid_entries || [];
-    let aliveMessage = "Run a check to see working proxies.";
-    if (check) aliveMessage = check.status === "running" ? "Waiting for results…" : "No working proxies found.";
-    alive.replaceChildren(aliveRows.length ? table(["Proxy", "Latency (ms)", "Negative check"], aliveRows,
-      (row, column) => ({ Proxy: proxyAddress(row), "Latency (ms)": row.latency_ms, "Negative check": row.negative_check_note })[column])
-      : el("p", aliveMessage, "empty"));
-    failed.replaceChildren(failedRows.length ? table(["Proxy or input line", "Reason"], failedRows,
-      (row, column) => column === "Reason" ? row.error : proxyAddress(row))
-      : el("p", "No failed results or invalid entries.", "empty"));
   }
 
   async function changeProxies(action, body, error = $("#proxies-error")) {
@@ -2026,7 +2007,7 @@
         const url = URL.createObjectURL(blob);
         const link = el("a");
         link.href = url;
-        link.download = `socks5-alive.${format}`;
+        link.download = `socks-alive.${format}`;
         document.body.appendChild(link);
         link.click();
         link.remove();

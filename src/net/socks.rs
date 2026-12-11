@@ -1,12 +1,61 @@
-//! Minimal SOCKS5 client and health-check probe. Target connections always pass
-//! validated IPs when scanning so proxies cannot re-resolve pinned names.
+//! SOCKS4/5 health checks and the SOCKS5 scan client.
 
 use crate::config::Socks5Profile;
 use anyhow::{Context, Result};
-use std::net::{IpAddr, SocketAddr};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SocksProtocol {
+    Socks4,
+    Socks5,
+}
+
+pub(crate) enum SocksProbeTarget {
+    V4(SocketAddrV4),
+    V5(SocketAddr),
+}
+
+impl SocksProbeTarget {
+    pub(crate) fn new(protocol: SocksProtocol, target: SocketAddr) -> Result<Self> {
+        match (protocol, target) {
+            (SocksProtocol::Socks4, SocketAddr::V4(target)) => {
+                anyhow::ensure!(
+                    target.ip().octets()[..3] != [0, 0, 0],
+                    "SOCKS4 target cannot be in 0.0.0.0/24"
+                );
+                Ok(Self::V4(target))
+            }
+            (SocksProtocol::Socks4, SocketAddr::V6(_)) => {
+                anyhow::bail!("SOCKS4 requires an IPv4 destination")
+            }
+            (SocksProtocol::Socks5, target) => Ok(Self::V5(target)),
+        }
+    }
+
+    pub(crate) async fn connect(
+        self,
+        proxy_addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<SocksProbeOutcome> {
+        match self {
+            Self::V4(target) => probe_socks4_connect(proxy_addr, target, timeout).await,
+            Self::V5(target) => {
+                probe_socks5_connect(
+                    proxy_addr,
+                    &Socks5Target::Ip(target.ip()),
+                    target.port(),
+                    timeout,
+                )
+                .await
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Socks5Target {
@@ -15,7 +64,7 @@ pub enum Socks5Target {
 }
 
 #[derive(Debug, Clone)]
-pub struct Socks5ProbeOutcome {
+pub struct SocksProbeOutcome {
     pub success: bool,
     pub reply_code: u8,
     pub latency_ms: u64,
@@ -148,7 +197,7 @@ pub async fn probe_socks5_connect(
     target: &Socks5Target,
     target_port: u16,
     timeout: Duration,
-) -> Result<Socks5ProbeOutcome> {
+) -> Result<SocksProbeOutcome> {
     let started = Instant::now();
     let request = build_connect_request(target, target_port)?;
     let exchange = async {
@@ -171,7 +220,7 @@ pub async fn probe_socks5_connect(
         let reply_code = head[1];
         let latency_ms = started.elapsed().as_millis() as u64;
         if reply_code != 0x00 {
-            return Ok(Socks5ProbeOutcome {
+            return Ok(SocksProbeOutcome {
                 success: false,
                 reply_code,
                 latency_ms,
@@ -179,7 +228,7 @@ pub async fn probe_socks5_connect(
             });
         }
         drain_bind_address(&mut stream, head[3]).await?;
-        Ok(Socks5ProbeOutcome {
+        Ok(SocksProbeOutcome {
             success: true,
             reply_code,
             latency_ms,
@@ -189,4 +238,41 @@ pub async fn probe_socks5_connect(
     tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| anyhow::anyhow!("SOCKS5 connection timed out"))?
+}
+
+/// Probe a SOCKS4 CONNECT to a validated IPv4 address with an empty USERID.
+async fn probe_socks4_connect(
+    proxy_addr: SocketAddr,
+    target: SocketAddrV4,
+    timeout: Duration,
+) -> Result<SocksProbeOutcome> {
+    let mut request = [0u8; 9];
+    request[..2].copy_from_slice(&[0x04, 0x01]);
+    request[2..4].copy_from_slice(&target.port().to_be_bytes());
+    request[4..8].copy_from_slice(&target.ip().octets());
+    let started = Instant::now();
+    let exchange = async {
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        stream.write_all(&request).await?;
+        let mut reply = [0u8; 8];
+        stream.read_exact(&mut reply).await?;
+        anyhow::ensure!(reply[0] == 0x00, "invalid SOCKS4 version in CONNECT reply");
+        let reply_code = reply[1];
+        let message = match reply_code {
+            0x5a => "succeeded".to_string(),
+            0x5b => "SOCKS4 request rejected or failed".to_string(),
+            0x5c => "SOCKS4 proxy could not reach identd".to_string(),
+            0x5d => "SOCKS4 user ID mismatch".to_string(),
+            other => anyhow::bail!("unknown SOCKS4 reply code {other}"),
+        };
+        Ok(SocksProbeOutcome {
+            success: reply_code == 0x5a,
+            reply_code,
+            latency_ms: started.elapsed().as_millis() as u64,
+            message,
+        })
+    };
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS4 connection timed out"))?
 }

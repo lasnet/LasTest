@@ -122,7 +122,7 @@
           <div class="nav-group" data-admin-only hidden>
             <p class="nav-label">Administration</p>
             <a href="#users" data-view-link="users"><svg class="icon" aria-hidden="true"><use href="#icon-users"/></svg>Users</a>
-            <a href="#proxies" data-view-link="proxies"><svg class="icon" aria-hidden="true"><use href="#icon-proxies"/></svg>SOCKS5</a>
+            <a href="#proxies" data-view-link="proxies"><svg class="icon" aria-hidden="true"><use href="#icon-proxies"/></svg>SOCKS</a>
             <a href="#settings" data-view-link="settings"><svg class="icon" aria-hidden="true"><use href="#icon-settings"/></svg>Settings</a>
           </div>
         </nav>
@@ -176,8 +176,8 @@
           <p>Manage access to LasTest and review account activity.</p>
         </div>
         <div class="view-heading" data-view-heading="proxies" hidden>
-          <h1 id="proxies-title">SOCKS5</h1>
-          <p>Upload or paste a SOCKS5 proxy list to check which proxies work.</p>
+          <h1 id="proxies-title">SOCKS</h1>
+          <p>Upload or paste a list to check SOCKS4 and SOCKS5 proxies.</p>
         </div>
         <div class="view-heading" data-view-heading="settings" hidden>
           <h1 id="settings-title">Settings</h1>
@@ -416,7 +416,7 @@
 
       <section data-view="proxies" class="view" hidden aria-labelledby="proxies-title">
         <section class="panel">
-          <h2>SOCKS5 list</h2>
+          <h2>Proxy list</h2>
           <form id="proxy-upload-form" novalidate>
             <div class="field">
               <label for="proxies-file">TXT file</label>
@@ -425,7 +425,7 @@
                 <button id="proxies-upload-button" type="submit" class="secondary" disabled>Upload TXT</button>
                 <button id="proxies-paste-button" type="button" class="secondary" aria-haspopup="dialog">Paste list</button>
               </div>
-              <p id="proxies-file-hint" class="muted field-hint">UTF-8, one host:port per line. Up to 1 MiB.</p>
+              <p id="proxies-file-hint" class="muted field-hint">UTF-8, up to 1 MiB. Use socks4://host:port or socks5://host:port. Plain host:port defaults to SOCKS5.</p>
             </div>
           </form>
           <div id="proxies-list-summary" class="proxy-list-summary" aria-live="polite"></div>
@@ -437,7 +437,7 @@
               <div class="field">
                 <label for="proxies-target-host">Target host</label>
                 <input id="proxies-target-host" value="1.1.1.1" autocomplete="off" spellcheck="false">
-                <p class="muted field-hint">Destination tested through each SOCKS5 proxy.</p>
+                <p class="muted field-hint">SOCKS4 requires an IPv4 destination.</p>
               </div>
               <div class="field scan-setting-number">
                 <label for="proxies-target-port">Target port</label>
@@ -472,14 +472,6 @@
         </section>
         <div id="proxies-metrics" class="metrics" hidden></div>
         <div id="proxies-check-status" class="proxy-status-bar" role="status"></div>
-        <section class="panel">
-          <h2>Alive proxies</h2>
-          <div id="proxies-alive" aria-live="polite"></div>
-        </section>
-        <section class="panel">
-          <h2>Failed and invalid entries</h2>
-          <div id="proxies-failed" aria-live="polite"></div>
-        </section>
       </section>
 
       <section data-view="settings" class="view" hidden aria-labelledby="settings-title">
@@ -532,12 +524,12 @@
 
   <dialog id="proxy-paste-dialog" aria-labelledby="proxy-paste-title">
     <form id="proxy-paste-form">
-      <h2 id="proxy-paste-title">Paste SOCKS5 list</h2>
+      <h2 id="proxy-paste-title">Paste proxy list</h2>
       <div class="field">
         <label for="proxies-text">Proxy addresses</label>
         <textarea id="proxies-text" rows="8" spellcheck="false" autocapitalize="off"
           aria-describedby="proxies-paste-hint proxies-paste-count" autofocus></textarea>
-        <p id="proxies-paste-hint" class="muted field-hint">One host:port per line. Blank lines and # comments are ignored.</p>
+        <p id="proxies-paste-hint" class="muted field-hint">One proxy per line. Use socks4://host:port or socks5://host:port. Plain host:port defaults to SOCKS5.</p>
         <p id="proxies-paste-count" class="muted field-hint" role="status"></p>
       </div>
       <p id="proxies-paste-error" class="error" role="alert"></p>

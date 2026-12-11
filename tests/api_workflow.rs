@@ -9,7 +9,7 @@ use std::sync::Arc;
 use support::{call, spawn_http_server, HttpResponse, TestEnv};
 
 #[tokio::test]
-async fn pasted_socks5_list_limits_input_before_deduplication() {
+async fn pasted_mixed_socks_list_limits_input_before_deduplication() {
     let env = TestEnv::new();
     let cookie = env.login_web().await;
     let headers = [
@@ -19,8 +19,8 @@ async fn pasted_socks5_list_limits_input_before_deduplication() {
     ];
     let upload = "/api/admin/proxies/upload";
     let contents = format!(
-        "# local fixture\r\n\r\n{}",
-        "127.0.0.1:1080\r\n".repeat(5000)
+        "# local fixture\r\n\r\nSOCKS4://127.0.0.1:1080\r\nsocks5://127.0.0.1:1080\r\n{}",
+        "127.0.0.1:1080\r\n".repeat(4998)
     );
     let saved = call(
         &env.app,
@@ -32,7 +32,9 @@ async fn pasted_socks5_list_limits_input_before_deduplication() {
     .await;
     assert_eq!(saved.status, StatusCode::CREATED, "{}", saved.text);
     assert_eq!(saved.body["list"]["filename"], "Pasted list");
-    assert_eq!(saved.body["list"]["valid_count"], 1);
+    assert_eq!(saved.body["list"]["valid_count"], 2);
+    assert_eq!(saved.body["list"]["preview"][0]["type"], "socks4");
+    assert_eq!(saved.body["list"]["preview"][1]["type"], "socks5");
 
     let oversized = contents + "127.0.0.1:1080\r\n";
     let rejected = call(
@@ -57,11 +59,11 @@ async fn pasted_socks5_list_limits_input_before_deduplication() {
     )
     .await;
     assert_eq!(file.status, StatusCode::CREATED, "{}", file.text);
-    assert_eq!(file.body["list"]["valid_count"], 1);
+    assert_eq!(file.body["list"]["valid_count"], 2);
 }
 
 #[tokio::test]
-async fn socks5_list_validation_reports_rejected_entries_without_network_access() {
+async fn socks_list_validation_reports_rejected_entries_without_network_access() {
     let env = TestEnv::new();
     let cookie = env.login_web().await;
     let headers = [
@@ -76,7 +78,7 @@ async fn socks5_list_validation_reports_rejected_entries_without_network_access(
         &env.app,
         Method::POST,
         &format!("{base}/upload"),
-        Some(json!({"filename": "socks.txt", "contents": "# input\n169.254.169.254:1080\ninvalid\n"})),
+        Some(json!({"filename": "socks.txt", "contents": "# input\nsocks4://169.254.169.254:1080\nhttp://127.0.0.1:1080\n"})),
         &headers,
     )
     .await;
@@ -107,12 +109,16 @@ async fn socks5_list_validation_reports_rejected_entries_without_network_access(
     assert_eq!(result["check"]["status"], "completed");
     assert_eq!(result["check"]["checked"], 2);
     assert_eq!(result["check"]["failed_count"], 2);
-    assert_eq!(result["check"]["failed"][0]["source_line"], "invalid");
+    assert_eq!(
+        result["check"]["failed"][0]["source_line"],
+        "http://127.0.0.1:1080"
+    );
+    assert_eq!(result["check"]["failed"][1]["type"], "socks4");
     assert_eq!(result["check"]["failed"][1]["host"], "169.254.169.254");
 }
 
 #[tokio::test]
-async fn admin_uploads_checks_and_exports_a_socks5_list_without_a_project() {
+async fn admin_uploads_checks_and_exports_a_mixed_socks_list_without_a_project() {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -136,43 +142,54 @@ async fn admin_uploads_checks_and_exports_a_socks5_list_without_a_project() {
     let release = Arc::new(Semaphore::new(0));
     let mut proxies = Vec::new();
     let mut fixtures = Vec::new();
-    for rejects_closed_port in [true, false] {
+    for (protocol, rejects_closed_port) in [(5, true), (5, false), (4, true), (4, false)] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         proxies.push(listener.local_addr().unwrap());
         let release = release.clone();
         fixtures.push(tokio::spawn(async move {
             for port in [8443u16, 8444] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut greeting = [0; 3];
-                stream.read_exact(&mut greeting).await.unwrap();
-                assert_eq!(greeting, [5, 1, 0]);
                 if port == 8443 {
                     release.acquire().await.unwrap().forget();
                 }
-                stream.write_all(&[5, 0]).await.unwrap();
-                let mut request = [0; 10];
-                stream.read_exact(&mut request).await.unwrap();
-                assert_eq!(&request[..8], &[5, 1, 0, 1, 127, 0, 0, 1]);
-                assert_eq!(&request[8..], &port.to_be_bytes());
-                let reply = if port == 8444 && rejects_closed_port {
-                    5
+                let reject = port == 8444 && rejects_closed_port;
+                if protocol == 5 {
+                    let mut greeting = [0; 3];
+                    stream.read_exact(&mut greeting).await.unwrap();
+                    assert_eq!(greeting, [5, 1, 0]);
+                    stream.write_all(&[5, 0]).await.unwrap();
+                    let mut request = [0; 10];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request[..8], &[5, 1, 0, 1, 127, 0, 0, 1]);
+                    assert_eq!(&request[8..], &port.to_be_bytes());
+                    let reply = if reject { 5 } else { 0 };
+                    stream
+                        .write_all(&[5, reply, 0, 1, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .unwrap();
                 } else {
-                    0
-                };
-                stream
-                    .write_all(&[5, reply, 0, 1, 127, 0, 0, 1, 0, 0])
-                    .await
-                    .unwrap();
+                    let mut request = [0; 9];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request[..2], &[4, 1]);
+                    assert_eq!(&request[2..4], &port.to_be_bytes());
+                    assert_eq!(&request[4..], &[127, 0, 0, 1, 0]);
+                    let reply = if reject { 0x5b } else { 0x5a };
+                    stream
+                        .write_all(&[0, reply, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                }
             }
         }));
     }
 
     let list = json!({"filename": "socks.txt", "contents": format!(
-        "\u{feff}# SOCKS5 fixtures\r\n{}\r\n{}\r\n{}\r\ninvalid\r\n", proxies[0], proxies[0], proxies[1]
+        "\u{feff}# SOCKS fixtures\r\n{}\r\nsocks5://{}\r\nsocks5://{}\r\nsocks4://{}\r\nsocks4://{}\r\ninvalid\r\n",
+        proxies[0], proxies[0], proxies[1], proxies[2], proxies[3]
     )});
     let uploaded = call(&env.app, Method::POST, upload, Some(list.clone()), &headers).await;
     assert_eq!(uploaded.status, StatusCode::CREATED, "{}", uploaded.text);
-    assert_eq!(uploaded.body["list"]["valid_count"], 2);
+    assert_eq!(uploaded.body["list"]["valid_count"], 4);
     assert_eq!(uploaded.body["list"]["invalid_count"], 1);
 
     let params = json!({"target_host": "127.0.0.1", "target_port": 8443,
@@ -200,7 +217,7 @@ async fn admin_uploads_checks_and_exports_a_socks5_list_without_a_project() {
     assert_eq!(running.body["check"]["id"], started.body["check"]["id"]);
     assert_eq!(running.body["check"]["status"], "running");
 
-    // Let both local fixture servers answer their positive and negative probes.
+    // Let the local fixture servers answer their positive and negative probes.
     release.add_permits(fixtures.len());
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         for task in fixtures {
@@ -218,15 +235,23 @@ async fn admin_uploads_checks_and_exports_a_socks5_list_without_a_project() {
     .await
     .unwrap();
     assert_eq!(result["check"]["status"], "completed");
-    assert_eq!(result["check"]["checked"], 3);
-    assert_eq!(result["check"]["alive_count"], 1);
-    assert_eq!(result["check"]["failed_count"], 2);
-    assert_eq!(result["check"]["alive"][0]["port"], proxies[0].port());
+    assert_eq!(result["check"]["checked"], 5);
+    assert_eq!(result["check"]["alive_count"], 2);
+    assert_eq!(result["check"]["failed_count"], 3);
+    let alive = result["check"]["alive"].as_array().unwrap();
+    assert!(alive
+        .iter()
+        .any(|item| item["type"] == "socks5" && item["port"] == proxies[0].port()));
+    assert!(alive
+        .iter()
+        .any(|item| item["type"] == "socks4" && item["port"] == proxies[2].port()));
     assert_eq!(result["check"]["failed"][0]["source_line"], "invalid");
-    assert!(result["check"]["failed"][1]["error"]
-        .as_str()
-        .unwrap()
-        .contains("negative check unexpectedly succeeded"));
+    for item in &result["check"]["failed"].as_array().unwrap()[1..] {
+        assert!(item["error"]
+            .as_str()
+            .unwrap()
+            .contains("negative check unexpectedly succeeded"));
+    }
     let export = call(
         &env.app,
         Method::GET,
@@ -236,7 +261,12 @@ async fn admin_uploads_checks_and_exports_a_socks5_list_without_a_project() {
     )
     .await;
     assert_eq!(export.status, StatusCode::OK);
-    assert_eq!(export.text, format!("{}\n", proxies[0]));
+    let mut exported: Vec<_> = export.text.lines().map(str::to_owned).collect();
+    exported.sort_unstable();
+    assert_eq!(
+        exported,
+        [proxies[0].to_string(), format!("socks4://{}", proxies[2])]
+    );
 }
 
 #[tokio::test]

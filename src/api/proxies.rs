@@ -1,6 +1,7 @@
 use super::{authenticate, require, validate_origin, ApiError, ApiResult, AppState};
 use crate::db::proxies::{ProxyCheckConfig, SaveProxyListError, StoredProxyList};
 use crate::domain::Role;
+use crate::net::socks::SocksProtocol;
 use crate::proxies::{self, StartCheckError};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
@@ -114,7 +115,7 @@ pub async fn upload(
         .map_err(|error| match error {
             SaveProxyListError::CheckRunning => ApiError::conflict(
                 "check_in_progress",
-                "Wait for the running SOCKS5 check to finish or cancel it before uploading a new list",
+                "Wait for the running SOCKS check to finish or cancel it before saving a new list",
             ),
             SaveProxyListError::Other(err) => ApiError::internal(err),
         })?;
@@ -163,13 +164,13 @@ pub async fn check(
         StartCheckError::InvalidConfig(msg) => ApiError::bad_request("invalid_params", msg),
         StartCheckError::NoList => ApiError::bad_request(
             "no_proxy_list",
-            "Upload a .txt file with SOCKS5 proxies before running the check",
+            "Upload a TXT file or paste a proxy list before running the check",
         ),
         StartCheckError::EmptyList => {
             ApiError::bad_request("invalid_proxy_list", "Uploaded proxy list is empty")
         }
         StartCheckError::AlreadyRunning => {
-            ApiError::conflict("check_in_progress", "A SOCKS5 check is already running")
+            ApiError::conflict("check_in_progress", "A SOCKS check is already running")
         }
         StartCheckError::Internal(err) => ApiError::internal(err),
     })?;
@@ -225,16 +226,19 @@ pub async fn export(
         .db
         .get_proxy_list()
         .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::not_found("no SOCKS5 proxy list uploaded"))?;
+        .ok_or_else(|| ApiError::not_found("no SOCKS proxy list saved"))?;
     let run = state
         .db
         .latest_proxy_check_for_list(&list.id)
         .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::conflict("check_not_run", "run a SOCKS5 check first"))?;
+        .ok_or_else(|| ApiError::conflict("check_not_run", "run a SOCKS check first"))?;
 
     let body = if format == "txt" {
         let mut text = String::new();
         for item in &run.alive {
+            if item.proxy_type == SocksProtocol::Socks4 {
+                text.push_str("socks4://");
+            }
             if item.host.contains(':') {
                 text.push_str(&format!("[{}]:{}\n", item.host, item.port));
             } else {
@@ -264,7 +268,7 @@ pub async fn export(
             (header::CONTENT_TYPE, content_type.to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"socks5-alive.{format}\""),
+                format!("attachment; filename=\"socks-alive.{format}\""),
             ),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],

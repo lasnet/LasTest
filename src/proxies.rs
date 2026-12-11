@@ -1,8 +1,8 @@
-//! Administration SOCKS5 proxy list parsing and concurrent health-checking.
+//! Administration SOCKS proxy list parsing and concurrent health-checking.
 //!
 //! Adapted from LasTest 1.x / pentest-platform `proxy_pool.py`:
-//! - Parses `host:port` lines from an uploaded UTF-8 `.txt` list.
-//! - Probes each SOCKS5 proxy against a live TCP destination (`1.1.1.1:443` by default)
+//! - Accepts SOCKS4 and SOCKS5 addresses from a file or pasted text.
+//! - Probes each proxy against a live TCP destination (`1.1.1.1:443` by default)
 //!   and records latency.
 //! - Optionally runs a negative sanity check against a closed port (`1.1.1.1:65535` by
 //!   default) to reject fake/transparent proxies that report success for every port.
@@ -15,7 +15,7 @@ use crate::db::proxies::{
 };
 use crate::db::Db;
 use crate::domain::now_rfc3339;
-use crate::net::socks::{probe_socks5_connect, Socks5Target};
+use crate::net::socks::{SocksProbeTarget, SocksProtocol};
 use crate::net::DnsClient;
 use crate::scope::{canonical_ip, normalize_domain, NetworkPolicy};
 use anyhow::Result;
@@ -67,14 +67,21 @@ impl ProxyCheckerState {
     }
 }
 
-pub fn parse_proxy_line(line: &str) -> Result<(String, u16)> {
+fn parse_proxy_line(line: &str) -> Result<(SocksProtocol, String, u16)> {
     let raw = line.trim();
     if raw.is_empty() {
         anyhow::bail!("empty proxy line");
     }
-    if raw.contains("://") {
-        anyhow::bail!("proxy line must be in host:port format without scheme");
-    }
+    let (protocol, raw) = match raw.split_once("://") {
+        Some((scheme, addr)) if scheme.eq_ignore_ascii_case("socks4") => {
+            (SocksProtocol::Socks4, addr)
+        }
+        Some((scheme, addr)) if scheme.eq_ignore_ascii_case("socks5") => {
+            (SocksProtocol::Socks5, addr)
+        }
+        Some(_) => anyhow::bail!("proxy scheme must be socks4:// or socks5://"),
+        None => (SocksProtocol::Socks5, raw),
+    };
     if raw.contains('@') {
         anyhow::bail!("proxy line must be in host:port format without credentials");
     }
@@ -116,7 +123,7 @@ pub fn parse_proxy_line(line: &str) -> Result<(String, u16)> {
     if port == 0 {
         anyhow::bail!("proxy port must be in range 1..65535");
     }
-    Ok((host, port))
+    Ok((protocol, host, port))
 }
 
 pub fn parse_proxy_list(
@@ -146,11 +153,11 @@ pub fn parse_proxy_list(
 
     for (line_no, line) in lines {
         match parse_proxy_line(line) {
-            Ok((host, port)) => {
-                if seen.insert((host.clone(), port)) {
+            Ok((proxy_type, host, port)) => {
+                if seen.insert((proxy_type, host.clone(), port)) {
                     entries.push(ProxyCandidate {
                         id: format!("pivot{next_id}"),
-                        proxy_type: "socks5".to_string(),
+                        proxy_type,
                         host,
                         port,
                     });
@@ -182,7 +189,7 @@ fn validate_target_endpoint(
     port: u16,
     label: &str,
     policy: &NetworkPolicy,
-) -> Result<(String, Socks5Target)> {
+) -> Result<String> {
     let raw = host.trim();
     anyhow::ensure!(!raw.is_empty(), "{label} host must not be empty");
     anyhow::ensure!(
@@ -192,41 +199,36 @@ fn validate_target_endpoint(
     anyhow::ensure!(port > 0, "{label} port must be between 1 and 65535");
     if let Ok(ip) = canonical_ip(raw) {
         policy.permits(ip)?;
-        return Ok((ip.to_string(), Socks5Target::Ip(ip)));
+        return Ok(ip.to_string());
     }
     let domain = normalize_domain(raw)?;
     if domain == "localhost" {
         policy.permits("127.0.0.1".parse()?)?;
     }
-    Ok((domain.clone(), Socks5Target::Domain(domain)))
+    Ok(domain)
 }
 
-pub fn normalize_and_validate_config(
-    config: &Config,
+fn normalize_and_validate_config(
+    policy: &NetworkPolicy,
     mut check: ProxyCheckConfig,
-) -> Result<(ProxyCheckConfig, Socks5Target, Socks5Target)> {
+) -> Result<ProxyCheckConfig> {
     anyhow::ensure!(
         (1..=30).contains(&check.timeout_seconds),
         "timeout_seconds must be between 1 and 30"
     );
-    let policy = config.network_policy();
-    let (target_host, target) =
-        validate_target_endpoint(&check.target_host, check.target_port, "target", &policy)?;
-    check.target_host = target_host;
-    let closed_target = if check.negative_check_enabled {
-        let (closed_host, closed_target) = validate_target_endpoint(
+    check.target_host =
+        validate_target_endpoint(&check.target_host, check.target_port, "target", policy)?;
+    check.closed_target_host = if check.negative_check_enabled {
+        validate_target_endpoint(
             &check.closed_target_host,
             check.closed_target_port,
             "closed_target",
-            &policy,
-        )?;
-        check.closed_target_host = closed_host;
-        closed_target
+            policy,
+        )?
     } else {
-        check.closed_target_host = check.closed_target_host.trim().to_string();
-        target.clone()
+        check.closed_target_host.trim().to_string()
     };
-    Ok((check, target, closed_target))
+    Ok(check)
 }
 
 enum ProbeOutcome {
@@ -234,7 +236,7 @@ enum ProbeOutcome {
     Failed(FailedProxyResult),
 }
 
-async fn resolve_proxy_addr(
+async fn resolve_permitted_addr(
     host: &str,
     port: u16,
     dns: &DnsClient,
@@ -252,29 +254,14 @@ async fn resolve_proxy_addr(
             Err(error) => last_error = Some(anyhow::Error::from(error)),
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no permitted address for proxy {host}")))
-}
-
-async fn pin_check_target(
-    target: Socks5Target,
-    port: u16,
-    dns: &DnsClient,
-    policy: &NetworkPolicy,
-) -> Result<Socks5Target> {
-    match target {
-        Socks5Target::Domain(host) => {
-            let addr = resolve_proxy_addr(&host, port, dns, policy).await?;
-            Ok(Socks5Target::Ip(addr.ip()))
-        }
-        ip => Ok(ip),
-    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no permitted address for {host}")))
 }
 
 async fn check_one_proxy(
     entry: ProxyCandidate,
     check_config: ProxyCheckConfig,
-    target: Socks5Target,
-    closed_target: Socks5Target,
+    target: SocketAddr,
+    closed_target: Option<SocketAddr>,
     dns: DnsClient,
     policy: NetworkPolicy,
     mut cancel: watch::Receiver<bool>,
@@ -284,22 +271,18 @@ async fn check_one_proxy(
     }
     let timeout = Duration::from_secs(check_config.timeout_seconds);
     let run = async {
-        let addr = resolve_proxy_addr(&entry.host, entry.port, &dns, &policy).await?;
-        let positive =
-            probe_socks5_connect(addr, &target, check_config.target_port, timeout).await?;
+        let target = SocksProbeTarget::new(entry.proxy_type, target)?;
+        let closed_target = closed_target
+            .map(|target| SocksProbeTarget::new(entry.proxy_type, target))
+            .transpose()?;
+        let addr = resolve_permitted_addr(&entry.host, entry.port, &dns, &policy).await?;
+        let positive = target.connect(addr, timeout).await?;
         if !positive.success {
             anyhow::bail!("{}", positive.message);
         }
         let mut negative_note = String::new();
-        if check_config.negative_check_enabled {
-            match probe_socks5_connect(
-                addr,
-                &closed_target,
-                check_config.closed_target_port,
-                timeout,
-            )
-            .await
-            {
+        if let Some(closed_target) = closed_target {
+            match closed_target.connect(addr, timeout).await {
                 Ok(outcome) if outcome.success => {
                     anyhow::bail!(
                         "negative check unexpectedly succeeded for {}:{}",
@@ -363,33 +346,35 @@ pub async fn start_proxy_check(
     actor: String,
     raw_check: ProxyCheckConfig,
 ) -> std::result::Result<ProxyCheckRun, StartCheckError> {
-    let (check_config, target, closed_target) =
-        normalize_and_validate_config(&config, raw_check)
-            .map_err(|error| StartCheckError::InvalidConfig(error.to_string()))?;
-    let dns = DnsClient::new(&config).map_err(StartCheckError::Internal)?;
     let policy = config.network_policy();
-    let target = pin_check_target(target, check_config.target_port, &dns, &policy)
-        .await
-        .map_err(|error| StartCheckError::InvalidConfig(format!("Target host: {error}")))?;
+    let check_config = normalize_and_validate_config(&policy, raw_check)
+        .map_err(|error| StartCheckError::InvalidConfig(error.to_string()))?;
+    let dns = DnsClient::new(&config).map_err(StartCheckError::Internal)?;
+    let target = resolve_permitted_addr(
+        &check_config.target_host,
+        check_config.target_port,
+        &dns,
+        &policy,
+    )
+    .await
+    .map_err(|error| StartCheckError::InvalidConfig(format!("Target host: {error}")))?;
     let closed_target = if check_config.negative_check_enabled {
-        let closed = pin_check_target(
-            closed_target,
+        let closed = resolve_permitted_addr(
+            &check_config.closed_target_host,
             check_config.closed_target_port,
             &dns,
             &policy,
         )
         .await
         .map_err(|error| StartCheckError::InvalidConfig(format!("Closed target host: {error}")))?;
-        if check_config.target_port == check_config.closed_target_port
-            && matches!((&target, &closed), (Socks5Target::Ip(a), Socks5Target::Ip(b)) if a == b)
-        {
+        if target == closed {
             return Err(StartCheckError::InvalidConfig(
                 "The positive and negative checks must use different endpoints".to_string(),
             ));
         }
-        closed
+        Some(closed)
     } else {
-        target.clone()
+        None
     };
     let mut active = checker.active.lock().await;
     if active.is_some() {
@@ -440,8 +425,8 @@ async fn execute_proxy_check(
     actor: String,
     run: ProxyCheckRun,
     entries: Vec<ProxyCandidate>,
-    target: Socks5Target,
-    closed_target: Socks5Target,
+    target: SocketAddr,
+    closed_target: Option<SocketAddr>,
     cancel: watch::Receiver<bool>,
     dns: DnsClient,
     policy: NetworkPolicy,
@@ -464,8 +449,6 @@ async fn execute_proxy_check(
             break;
         }
         let check_config = run.config.clone();
-        let target = target.clone();
-        let closed_target = closed_target.clone();
         let dns = dns.clone();
         let policy = policy.clone();
         let cancel = cancel.clone();
