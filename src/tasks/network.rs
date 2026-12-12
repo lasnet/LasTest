@@ -31,8 +31,6 @@ struct TcpParams {
     proxy_attempts: Option<u8>,
     #[serde(default)]
     proxy_confirmations: Option<u8>,
-    #[serde(default)]
-    verify_open_directly: bool,
 }
 
 pub async fn run_tcp(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
@@ -66,16 +64,7 @@ pub async fn run_tcp(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
         anyhow::bail!("TCP probe budget exceeds configured target limit");
     }
     if let Some(source) = source {
-        return run_combined_proxy(
-            ctx,
-            ips,
-            ports,
-            source,
-            attempts,
-            confirmations,
-            params.verify_open_directly,
-        )
-        .await;
+        return run_combined_proxy(ctx, ips, ports, source, attempts, confirmations).await;
     }
     let profile = match &params.proxy_profile {
         Some(name) => Some(
@@ -211,7 +200,6 @@ struct PortReport {
     proxies: Vec<String>,
     errors: Vec<String>,
     attempts: Vec<Value>,
-    direct_verification: Option<&'static str>,
 }
 
 async fn run_combined_proxy(
@@ -221,7 +209,6 @@ async fn run_combined_proxy(
     source: ProxySource,
     attempts: u8,
     confirmations: u8,
-    verify_open_directly: bool,
 ) -> Result<TaskOutcome> {
     let pool = proxy_scan::load_pool(ctx, &source).await?;
     let mut outcome = TaskOutcome::new();
@@ -264,16 +251,7 @@ async fn run_combined_proxy(
             let port = *port;
             pending.spawn(async move {
                 let _permit = permit.acquire_owned().await.expect("semaphore closed");
-                probe_port_via_pool(
-                    &task_ctx,
-                    ip,
-                    port,
-                    proxies,
-                    attempts,
-                    confirmations,
-                    verify_open_directly,
-                )
-                .await
+                probe_port_via_pool(&task_ctx, ip, port, proxies, attempts, confirmations).await
             });
         }
     }
@@ -295,7 +273,6 @@ async fn run_combined_proxy(
             "proxy_failures": report.proxy_failures,
             "proxies": report.proxies,
             "attempts": report.attempts,
-            "direct_verification": report.direct_verification,
         });
         outcome.observe(
             "tcp.connect",
@@ -344,7 +321,6 @@ async fn run_combined_proxy(
                 "attempts": report.attempts.len(),
                 "proxies": report.proxies,
                 "attempt_details": report.attempts,
-                "direct_verification": report.direct_verification,
             })),
         }
         outcome.processed();
@@ -361,7 +337,6 @@ async fn run_combined_proxy(
         "proxy_unverified_skipped": pool.unverified_skipped,
         "proxy_attempts": attempts,
         "proxy_confirmations": confirmations,
-        "verify_open_directly": verify_open_directly,
         "proxy_failures": proxy_failure_count,
         "confirmed_ports": confirmed,
         "candidate_ports": candidates,
@@ -381,7 +356,6 @@ async fn probe_port_via_pool(
     proxies: Vec<ProxyEndpoint>,
     attempts: u8,
     confirmations: u8,
-    verify_open_directly: bool,
 ) -> Result<PortReport> {
     let timeout = Duration::from_secs(ctx.config.http_timeout_seconds);
     let attempts = usize::from(attempts.max(1));
@@ -431,29 +405,6 @@ async fn probe_port_via_pool(
     } else {
         "candidate"
     };
-    let mut state = state;
-    let mut direct_verification = None;
-    if verify_open_directly && state == "open" {
-        match probe_tcp(
-            ip,
-            port,
-            Duration::from_secs(ctx.config.http_timeout_seconds),
-            &ctx.config.network_policy(),
-        )
-        .await
-        {
-            Ok(probe) if probe.state == ProbeState::Open => {}
-            Ok(probe) => {
-                state = "candidate";
-                direct_verification = Some(probe.state.as_str());
-            }
-            Err(error) => {
-                state = "candidate";
-                direct_verification = Some("error");
-                errors.push(format!("direct verification failed: {error}"));
-            }
-        }
-    }
 
     Ok(PortReport {
         ip,
@@ -465,7 +416,6 @@ async fn probe_port_via_pool(
         proxies: proxies_used,
         errors,
         attempts: attempts_log,
-        direct_verification,
     })
 }
 
