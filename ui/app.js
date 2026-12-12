@@ -2882,6 +2882,9 @@
           if (hint && settingsModule?.id === module.id) hint.textContent = `Could not load SOCKS sources. ${error.message}`;
         });
       }
+      if (module.id === "ports") {
+        content.appendChild(el("p", "Engines: Native TCP connect (tcp.connect) and Nmap profile (nmap.profile). Select one or both below.", "muted field-hint"));
+      }
       const tasks = moduleTasks(module);
       if (!tasks.length) content.appendChild(el("p", "No implemented tasks are available for this module yet.", "empty"));
       for (const task of tasks) {
@@ -2893,7 +2896,7 @@
         choice.dataset.scanTask = task.name;
         choice.checked = scanChoices.get(module.id)?.has(task.name) || false;
         choice.disabled = !task.available || scanning || state.me?.role === "viewer";
-        append(choiceLabel, choice, el("span", task.title));
+        append(choiceLabel, choice, el("span", task.title), el("span", ` ${task.name}`, "muted task-id"));
         legend.appendChild(choiceLabel);
         section.appendChild(legend);
         if (task.unavailable_reason) section.appendChild(el("p", task.unavailable_reason, "muted"));

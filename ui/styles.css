@@ -747,6 +747,7 @@ dialog .button-row { justify-content: flex-end; }
 #scan-dialog-content { display: grid; gap: 16px; }
 .scan-task-settings { min-width: 0; margin: 0; padding: 12px 18px 16px; border: 1px solid var(--rule); border-radius: var(--radius); }
 .scan-task-settings legend { max-width: 100%; padding: 0 6px; }
+.scan-task-settings .task-id { margin-left: 4px; font-size: 12px; }
 .scan-task-settings .checkbox { display: flex; align-items: center; gap: 8px; }
 .scan-task-settings input[type="checkbox"] { width: 18px; height: 18px; min-height: 18px; margin: 0; padding: 0; flex: none; }
 .scan-task-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px 32px; margin: 4px 0 0 28px; }
