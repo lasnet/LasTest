@@ -1021,12 +1021,22 @@
         }
       }
     }
+    const portSummary = job.task_type === "tcp.connect" || job.result?.mode === "nmap_proxied"
+      ? {
+          open: job.result?.confirmed_ports?.length || 0,
+          candidate: job.result?.candidate_ports?.length || 0,
+          closed: Array.isArray(job.result?.closed_ports) ? job.result.closed_ports.length : null,
+          proxyFailures: typeof job.result?.proxy_failures === "number" ? job.result.proxy_failures : null,
+          attempts: typeof job.result?.attempts?.length === "number" ? job.result.attempts.length : null,
+        }
+      : null;
     return {
       id, task_type, status, finished_at, counters, error, archived, chain_order,
       chain: chain && { name: chain.name, status: chain.status },
       artifacts: artifacts?.map(({ kind, size, href }) => ({ kind, size, href })),
       result: { engine, partial, checked, foundCount: found?.length, unprocessed, rate_limit, checkpointed, errors },
       httpErrors,
+      portSummary,
     };
   }
 
@@ -1087,6 +1097,17 @@
       details.appendChild(append(counter, el("dt", label), el("dd", countLabel.format(count || 0))));
     }
     card.appendChild(details);
+    if (job.portSummary) {
+      const summary = job.portSummary;
+      const parts = [
+        `Open ${countLabel.format(summary.open)}`,
+        `Candidates ${countLabel.format(summary.candidate)}`,
+      ];
+      if (summary.closed !== null) parts.push(`Closed ${countLabel.format(summary.closed)}`);
+      if (summary.proxyFailures !== null) parts.push(`Proxy failures ${countLabel.format(summary.proxyFailures)}`);
+      if (summary.attempts !== null) parts.push(`Attempts ${countLabel.format(summary.attempts)}`);
+      card.appendChild(el("p", `Ports: ${parts.join(" · ")}`, "muted"));
+    }
     if (job.task_type === "dns.wordlist" && job.status === "queued") card.appendChild(el("p", "Wordlist waits for other checks to finish and for the single wordlist slot.", "muted"));
     if (job.result?.engine === "dnsx") {
       card.appendChild(el("p", `Checked ${countLabel.format(job.result.checked || 0)} · Found ${countLabel.format(job.result.foundCount || 0)} · Remaining ${countLabel.format(job.result.unprocessed || 0)} · DNS limit ${job.result.rate_limit}/s`, "muted"));
@@ -2955,8 +2976,8 @@
           } else {
             if (key === "ports") {
               const preset = el("select"); preset.setAttribute("aria-label", `Port preset for ${task.title}`);
-              const presets = { common: "22, 80, 443, 445, 3389, 8080, 8443", web: "80, 443, 8000, 8080, 8443, 8888" };
-              preset.append(new Option("Common services", "common"), new Option("Web services", "web"), new Option("Custom ports", "custom"));
+              const presets = { common: "22, 80, 443, 445, 3389, 8080, 8443", web: "80, 443, 8000, 8080, 8443, 8888", range: "1-1000" };
+              preset.append(new Option("Common services", "common"), new Option("Web services", "web"), new Option("Ports 1–1000", "range"), new Option("Custom ports", "custom"));
               if (!input.value) input.value = presets.common;
               preset.value = Object.keys(presets).find((key) => presets[key].replaceAll(" ", "") === input.value.replaceAll(" ", "")) || "custom";
               preset.addEventListener("change", () => { if (presets[preset.value]) input.value = presets[preset.value]; });
@@ -2972,6 +2993,7 @@
             resolver: "Dedicated uses the installation’s wordlist DNS server. System uses system DNS.",
             proxy_attempts: "Distinct proxies tried per port or target when SOCKS is enabled.",
             proxy_confirmations: "Successful proxies required before a port is reported open.",
+            ports: "Comma-separated ports or ranges, e.g. 22,80,443,8000-8100. Maximum 1024 ports.",
           };
           if (help[key]) {
             const hint = el("p", help[key], "muted field-hint");
@@ -2996,6 +3018,27 @@
     $("#scan-module-dialog").showModal();
   }
 
+  function parsePortList(value) {
+    const ports = [];
+    for (const part of value.split(/[,\n]+/).map((item) => item.trim()).filter(Boolean)) {
+      const range = part.match(/^(\d+)\s*-\s*(\d+)$/);
+      if (range) {
+        const start = Number(range[1]);
+        const end = Number(range[2]);
+        if (!Number.isInteger(start) || !Number.isInteger(end) || start > end) {
+          throw new Error("Enter a valid port range such as 1-1000.");
+        }
+        for (let port = start; port <= end; port += 1) {
+          ports.push(port);
+          if (ports.length > 1024) throw new Error("Enter at most 1024 TCP ports.");
+        }
+      } else {
+        ports.push(Number(part));
+      }
+    }
+    return ports;
+  }
+
   function readTaskParams(task) {
     const params = {};
     for (const input of $$("#scan-dialog-content [data-scan-param]").filter((node) => node.dataset.task === task.name)) {
@@ -3012,10 +3055,15 @@
         continue;
       }
       if (schema.type === "array") {
-        const values = input.value.split(/[,\n]+/).map((value) => value.trim()).filter(Boolean);
-        params[key] = schema.items?.type === "integer" ? values.map(Number) : values;
-        if (schema.items?.enum && values.some((value) => !schema.items.enum.includes(value))) throw new Error(`Choose valid ${key} from the listed options.`);
-        if (schema.items?.type === "integer" && params[key].some((value) => !Number.isInteger(value) || value < 1 || value > 65535)) throw new Error("Enter valid TCP ports from 1 to 65535.");
+        if (schema.items?.type === "integer") {
+          params[key] = parsePortList(input.value);
+          if (params[key].length > 1024) throw new Error("Enter at most 1024 TCP ports.");
+          if (params[key].some((value) => !Number.isInteger(value) || value < 1 || value > 65535)) throw new Error("Enter valid TCP ports from 1 to 65535.");
+        } else {
+          const values = input.value.split(/[,\n]+/).map((value) => value.trim()).filter(Boolean);
+          params[key] = values;
+          if (schema.items?.enum && values.some((value) => !schema.items.enum.includes(value))) throw new Error(`Choose valid ${key} from the listed options.`);
+        }
       } else if (schema.type === "integer") {
         params[key] = Number(input.value);
         if (!Number.isInteger(params[key]) || (schema.enum && !schema.enum.includes(params[key])) || params[key] < (schema.minimum ?? 0) || (schema.maximum && params[key] > schema.maximum)) throw new Error(`Invalid ${scanFieldLabels[key] || key}.`);
