@@ -94,6 +94,7 @@
       </div>
       <div class="project-control">
         <label for="project-select">Project</label>
+        <button id="new-project-button" class="icon-button" type="button" aria-label="New project" aria-haspopup="dialog" title="New project" hidden><svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg></button>
         <div class="project-field">
           <svg class="icon" aria-hidden="true"><use href="#icon-project"/></svg>
           <div class="project-caption" aria-hidden="true">
@@ -107,6 +108,7 @@
       </div>
       <div id="sidebar-menu" class="sidebar-menu">
         <nav aria-label="Main navigation">
+          <a href="#projects" data-view-link="projects"><svg class="icon" aria-hidden="true"><use href="#icon-project"/></svg>Manage projects</a>
           <div class="nav-group">
             <p class="nav-label">Workspace</p>
             <a href="#dashboard" data-view-link="dashboard"><svg class="icon" aria-hidden="true"><use href="#icon-dashboard"/></svg>Dashboard</a>
@@ -147,6 +149,10 @@
 
     <header class="workspace-header">
       <div class="workspace-heading">
+        <div class="view-heading" data-view-heading="projects" hidden>
+          <h1 id="projects-title">Projects</h1>
+          <p>Manage active and archived projects.</p>
+        </div>
         <div class="view-heading" data-view-heading="dashboard" hidden>
           <h1 id="dashboard-title">Dashboard</h1>
           <p>Scan activity and observations for the selected project.</p>
@@ -185,30 +191,28 @@
       </div>
       <div class="header-actions">
         <button id="refresh-button" class="secondary refresh-button" aria-label="Refresh" title="Refresh"><svg class="icon" aria-hidden="true"><use href="#icon-refresh"/></svg><span>Refresh</span></button>
-        <button id="new-project-button" class="primary" aria-label="New project" title="New project"><svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg><span>New project</span></button>
       </div>
     </header>
 
     <main class="workspace">
-      <section id="new-project-panel" class="panel" hidden aria-labelledby="new-project-title">
-        <h2 id="new-project-title">Create project</h2>
-        <form id="new-project-form" class="grid-form project-form">
-          <div class="field">
-            <label for="project-name">Name</label>
-            <input id="project-name" required pattern="[A-Za-z0-9][A-Za-z0-9._-]*" maxlength="64">
+      <section data-view="projects" class="view" hidden aria-labelledby="projects-title">
+        <div class="section-tabs" id="projects-tabs" role="tablist" aria-label="Project status">
+          <button role="tab" id="projects-active" aria-selected="true" aria-controls="projects-panel">Active</button>
+          <button role="tab" id="projects-archived" aria-selected="false" aria-controls="projects-panel" tabindex="-1">Archived</button>
+        </div>
+        <div class="panel" id="projects-panel" role="tabpanel" aria-labelledby="projects-active">
+          <div class="projects-toolbar">
+            <input type="search" id="projects-search" placeholder="Search by project name or client…" aria-label="Search by project name or client">
+            <button id="projects-create" class="primary" aria-haspopup="dialog" hidden><svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg>New project</button>
           </div>
-          <div class="field">
-            <label for="project-client">Client</label>
-            <input id="project-client">
-          </div>
-          <div class="field field-wide">
-            <label for="project-description">Description</label>
-            <input id="project-description">
-          </div>
-          <button type="submit" class="primary">Create</button>
-        </form>
+          <div id="projects-table"></div>
+          <nav class="assets-pagination" id="projects-pagination" aria-label="Project pages" hidden>
+            <button id="projects-previous">Previous</button>
+            <span id="projects-range" role="status"></span>
+            <button id="projects-next">Next</button>
+          </nav>
+        </div>
       </section>
-
 
       <section data-view="dashboard" class="view" hidden aria-labelledby="dashboard-title">
         <div id="dashboard-empty" class="empty dashboard-empty" hidden></div>
@@ -553,6 +557,50 @@
       </section>
     </main>
   </div>
+
+  <div id="project-actions" popover="auto" role="group" aria-label="Project actions"></div>
+  <dialog id="project-dialog" aria-labelledby="project-title">
+    <form id="project-form">
+      <div class="scan-dialog-heading">
+        <h2 id="project-title">New project</h2>
+        <button type="button" class="icon-button" aria-label="Close" data-project-cancel>×</button>
+      </div>
+      <div class="field">
+        <label for="project-name">Project name</label>
+        <input id="project-name" required autofocus pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" maxlength="64" aria-describedby="project-name-hint">
+        <p id="project-name-hint" class="muted field-hint">Start with a letter or number. Use A–Z, a–z, 0–9, dots, hyphens or underscores. Avoid consecutive dots.</p>
+      </div>
+      <div class="field">
+        <label for="project-client">Client</label>
+        <input id="project-client">
+      </div>
+      <div class="field">
+        <label for="project-description">Description</label>
+        <textarea id="project-description" rows="4"></textarea>
+      </div>
+      <p id="project-error" class="error" role="alert"></p>
+      <div class="button-row">
+        <button type="button" data-project-cancel>Cancel</button>
+        <button id="project-save" type="submit" class="primary">Create project</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="project-confirm-dialog" aria-labelledby="project-confirm-title" aria-describedby="project-confirm-description">
+    <form id="project-confirm-form">
+      <h2 id="project-confirm-title"></h2>
+      <p id="project-confirm-description"></p>
+      <dl id="project-summary" hidden></dl>
+      <div class="field" id="project-confirm-field" hidden>
+        <label for="project-confirm-name"></label>
+        <input id="project-confirm-name" autocomplete="off" spellcheck="false">
+      </div>
+      <p id="project-confirm-error" class="error" role="alert"></p>
+      <div class="button-row">
+        <button type="button" data-project-cancel autofocus>Cancel</button>
+        <button id="project-confirm" type="submit"></button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="proxy-paste-dialog" aria-labelledby="proxy-paste-title">
     <form id="proxy-paste-form">

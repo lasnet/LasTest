@@ -57,7 +57,7 @@
   const timeLabel = new Intl.DateTimeFormat("en-GB", { timeStyle: "medium", timeZone: "UTC" });
   const countLabel = new Intl.NumberFormat("en");
   const dateColumns = new Set(["Time", "Finished", "Observed", "First seen", "Last seen", "Created", "Approved", "Last checked", "Last scan"]);
-  const numberColumns = new Set(["HTTP status", "Port", "Evaluated", "Findings", "Not applicable", "Entries", "Working", "Scans", "Times open"]);
+  const numberColumns = new Set(["Active jobs", "HTTP status", "Port", "Evaluated", "Findings", "Not applicable", "Entries", "Working", "Scans", "Times open"]);
   const wrapColumns = new Set(["Result", "URL", "Value", "Reason", "Title", "Asset", "Entity"]);
   const severityStyles = { critical: "bad", high: "bad", medium: "warn" };
   const assetMetrics = [["Hosts", "hosts"], ["IP addresses", "ips"], ["URLs", "urls"]];
@@ -264,6 +264,7 @@
     invalidateResources(...resources.keys());
     resetProject("");
     state.projects = [];
+    resetProjectManager();
     state.taskTypes = [];
     state.providers = {};
     state.dnsWordlists = [];
@@ -311,7 +312,7 @@
     const admin = state.me.role === "admin";
     $$("[data-admin-only]").forEach((node) => { node.hidden = !admin; });
     const analyst = admin || state.me.role === "analyst";
-    $("#new-project-button").hidden = !analyst;
+    $("#new-project-button").hidden = $("#projects-create").hidden = !analyst;
     $("#start-scanning-button").disabled = true;
     $("#save-approve-scope-button").disabled = !analyst;
     $("#add-rule-button").disabled = !analyst;
@@ -323,6 +324,9 @@
       state.me = value.user;
       showApp();
       await loadProjects();
+      if (!location.hash || (!state.projectId && location.hash === "#dashboard")) {
+        history.replaceState(null, "", state.projectId ? "#dashboard" : "#projects");
+      }
       route();
     } catch (_) {
       showLogin();
@@ -336,11 +340,18 @@
     }
   }
 
+  let projectListRequest = 0;
   async function loadProjects() {
     const user = state.me;
-    const value = await api("/api/projects?limit=500");
-    if (state.me !== user) return;
-    state.projects = value.items || [];
+    const request = ++projectListRequest;
+    const items = [];
+    for (;;) {
+      const page = await api(`/api/projects?limit=500&offset=${items.length}`);
+      if (state.me !== user || request !== projectListRequest) return;
+      items.push(...page.items);
+      if (!page.items.length || items.length >= page.total) break;
+    }
+    state.projects = items;
     let projectId = state.projectId;
     if (!projectId) {
       try { projectId = localStorage.getItem(projectStorageKey()) || ""; } catch {}
@@ -470,13 +481,21 @@
     for (const render of projectRenderers) pendingRenders.add(render);
   }
 
-  function selectProject(id) {
-    resetProject(id);
-    rememberProject();
-    renderProjectCaption();
+  function selectProject(id, dashboard = false) {
+    if (id !== state.projectId) {
+      resetProject(id);
+      rememberProject();
+      renderProjectCaption();
+    }
+    $("#project-select").value = id;
     notice("");
-    renderCurrent();
-    return refreshAndPoll();
+    if (dashboard) {
+      if (location.hash !== "#dashboard") history.pushState(null, "", "#dashboard");
+      route();
+    } else {
+      renderCurrent();
+      refreshAndPoll();
+    }
   }
 
   function requireProject() {
@@ -487,6 +506,7 @@
 
   function route() {
     if (!state.me) return;
+    dismissProjectActions();
     const previous = currentSection();
     const hash = location.hash.slice(1);
     const view = hash.startsWith("settings/") ? "settings" : hash.startsWith("assets/") ? "assets" : hash;
@@ -792,6 +812,7 @@
   }
 
   const sectionLoaders = {
+    projects: [loadProjectPage],
     dashboard: [loadDashboard],
     scope: [loadScope],
     scans: [loadTaskTypes, loadJobs, loadScope],
@@ -811,7 +832,7 @@
     const user = state.me;
     const projectId = state.projectId;
     if (!user) return;
-    if (!projectId && !adminViews.has(state.view)) return;
+    if (!projectId && state.view !== "projects" && !adminViews.has(state.view)) return;
     try {
       await Promise.all(loaders.map((load) => load(force)));
     } catch (error) {
@@ -2016,7 +2037,7 @@
       $("#login-password").value = "";
       showApp();
       await loadProjects();
-      history.replaceState(history.state, "", "#dashboard");
+      history.replaceState(history.state, "", state.projectId ? "#dashboard" : "#projects");
       route();
     } catch (err) {
       error.textContent = err.message;
@@ -2278,37 +2299,325 @@
     showLogin();
   });
 
-  $("#project-select").addEventListener("change", (event) => selectProject(event.target.value));
+  const projectTabs = $$("#projects-tabs button");
+  const projectActions = $("#project-actions");
+  const projectDialog = $("#project-dialog");
+  const confirmDialog = $("#project-confirm-dialog");
+  const projectPageSize = 25;
+  let projectsOffset = 0;
+  let projectsSearchTimer;
+  let pendingProject = null;
 
-  $("#new-project-button").addEventListener("click", () => {
-    const panel = $("#new-project-panel");
-    panel.hidden = !panel.hidden;
-    if (!panel.hidden) $("#project-name").focus();
-  });
+  function resetProjectManager() {
+    clearTimeout(projectsSearchTimer);
+    projectDialog.close();
+    confirmDialog.close();
+    dismissProjectActions();
+    pendingProject = null;
+    $("#projects-search").value = "";
+    $("#projects-table").replaceChildren();
+    $("#projects-pagination").hidden = true;
+    $("#projects-active").textContent = "Active";
+    $("#projects-archived").textContent = "Archived";
+    selectProjectTab(projectTabs[0]);
+  }
 
-  $("#new-project-form").addEventListener("submit", async (event) => {
+  function selectProjectTab(selected) {
+    projectsOffset = 0;
+    for (const tab of projectTabs) {
+      tab.setAttribute("aria-selected", String(tab === selected));
+      tab.tabIndex = tab === selected ? 0 : -1;
+    }
+    $("#projects-panel").setAttribute("aria-labelledby", selected.id);
+  }
+
+  for (const tab of projectTabs) {
+    tab.addEventListener("click", () => {
+      selectProjectTab(tab);
+      refreshAndPoll(true);
+    });
+  }
+  $("#projects-tabs").addEventListener("keydown", (event) => {
+    let tab;
+    switch (event.key) {
+      case "Home": tab = projectTabs[0]; break;
+      case "End": tab = projectTabs[1]; break;
+      case "ArrowLeft":
+      case "ArrowRight": tab = projectTabs[1 - projectTabs.indexOf(event.target)]; break;
+      default: return;
+    }
     event.preventDefault();
-    try {
-      const value = await api("/api/projects", {
-        method: "POST",
-        body: {
-          name: $("#project-name").value,
-          client: $("#project-client").value,
-          description: $("#project-description").value,
-        },
+    tab.focus();
+    tab.click();
+  });
+  $("#projects-search").addEventListener("input", () => {
+    projectsOffset = 0;
+    clearTimeout(projectsSearchTimer);
+    projectsSearchTimer = setTimeout(() => { if (state.view === "projects") refreshAndPoll(true); }, 200);
+  });
+  for (const [id, step] of [["previous", -1], ["next", 1]]) {
+    $("#projects-" + id).addEventListener("click", () => {
+      projectsOffset = Math.max(0, projectsOffset + step * projectPageSize);
+      refreshAndPoll(true);
+    });
+  }
+
+  function loadProjectPage() {
+    clearTimeout(projectsSearchTimer);
+    const archived = $("#projects-archived").getAttribute("aria-selected") === "true";
+    const q = $("#projects-search").value.trim();
+    const params = new URLSearchParams({ archived, q, limit: projectPageSize, offset: projectsOffset });
+    const node = $("#projects-table");
+    return loadResource("project-page", "/api/projects?" + params, (page) => {
+      if (projectsOffset && projectsOffset >= page.total) {
+        projectsOffset = Math.max(0, Math.floor((page.total - 1) / projectPageSize) * projectPageSize);
+        void refreshAndPoll(true);
+        return;
+      }
+      $("#projects-active").textContent = `Active (${countLabel.format(page.active_count)})`;
+      $("#projects-archived").textContent = `Archived (${countLabel.format(page.archived_count)})`;
+      $("#projects-pagination").hidden = page.total <= projectPageSize;
+      $("#projects-previous").disabled = !projectsOffset;
+      $("#projects-next").disabled = projectsOffset + page.items.length >= page.total;
+      $("#projects-range").textContent = `${projectsOffset + 1}–${projectsOffset + page.items.length} of ${page.total}`;
+      if (!page.items.length) {
+        const message = q ? "No projects match your search." : archived ? "No archived projects."
+          : state.me.role === "viewer" ? "No active projects." : "Create a project to get started.";
+        node.replaceChildren(el("p", message, "empty"));
+        return;
+      }
+      const columns = ["Project", "Client", "Scope", "Active jobs", "Created"];
+      if (!archived || state.me.role !== "viewer") columns.push("Actions");
+      node.replaceChildren(table(columns, page.items, projectCell,
+        (item) => item.project.id === state.projectId ? "current-project" : ""));
+    }, {
+      force: true,
+      onStart() {
+        dismissProjectActions();
+        node.setAttribute("aria-busy", "true");
+        node.inert = true;
+      },
+      onFinish() { node.removeAttribute("aria-busy"); node.inert = false; },
+      onError(error) {
+        node.replaceChildren(el("p", error.message, "error"));
+        $("#projects-pagination").hidden = true;
+      },
+    });
+  }
+
+  function projectCell(item, column) {
+    const { project, archived } = item;
+    switch (column) {
+      case "Project": {
+        const name = archived ? el("strong", project.name) : el("button", project.name, "project-open");
+        if (!archived) name.addEventListener("click", () => openProject(project.id));
+        if (project.id === state.projectId) name.setAttribute("aria-current", "true");
+        const description = el("span", project.description, "project-note");
+        description.title = project.description;
+        return append(el("div"), name, description);
+      }
+      case "Client": return project.client;
+      case "Scope": {
+        const status = item.scope_status?.replaceAll("_", " ") || "draft";
+        return el("span", status[0].toUpperCase() + status.slice(1), "badge " + (status === "approved" ? "ok" : "warn"));
+      }
+      case "Active jobs": return countLabel.format(item.active_jobs);
+      case "Created": return project.created_at;
+      default: {
+        const button = el("button", "⋯", "icon-button project-more");
+        button.setAttribute("aria-label", "Actions for " + project.name);
+        button.setAttribute("aria-controls", projectActions.id);
+        button.addEventListener("click", () => showProjectActions(button, item));
+        return button;
+      }
+    }
+  }
+
+  function showProjectActions(button, { project, archived }) {
+    projectActions.replaceChildren();
+    function action(text, handler, className) {
+      const entry = el("button", text, className);
+      entry.addEventListener("click", () => {
+        dismissProjectActions();
+        button.focus({ preventScroll: true });
+        handler();
       });
-      $("#new-project-panel").hidden = true;
-      $("#new-project-form").reset();
-      await loadProjects();
-      $("#project-select").value = value.project.id;
-      await selectProject(value.project.id);
-      notice("Project created. Add and approve scope before submitting scans.", "info");
-    } catch (error) {
-      notice(error.message, "error");
+      projectActions.appendChild(entry);
+    }
+    if (!archived) {
+      action("Open project", () => openProject(project.id));
+      if (state.me.role !== "viewer") {
+        action("Edit project", () => editProject(project));
+        action("Archive project", () => confirmProject(project, "archive"));
+      }
+    } else {
+      action("Restore project", () => confirmProject(project, "restore"));
+      if (state.me.role === "admin") action("Delete permanently", () => confirmProject(project, "delete"), "danger");
+    }
+    if (!projectActions.showPopover) {
+      button.replaceWith(...projectActions.children);
+      return;
+    }
+    projectActions.showPopover({ source: button });
+    const rect = button.getBoundingClientRect();
+    const { offsetWidth: width, offsetHeight: height } = projectActions;
+    projectActions.style.left = Math.max(8, rect.right - width) + "px";
+    projectActions.style.top = (rect.bottom + height + 12 < innerHeight ? rect.bottom + 4 : rect.top - height - 4) + "px";
+    projectActions.firstChild.focus({ preventScroll: true });
+  }
+
+  function dismissProjectActions() {
+    projectActions.hidePopover?.();
+  }
+  projectActions.addEventListener("toggle", (event) => {
+    if (event.newState === "open") {
+      window.addEventListener("resize", dismissProjectActions);
+      window.addEventListener("scroll", dismissProjectActions, true);
+    } else {
+      window.removeEventListener("resize", dismissProjectActions);
+      window.removeEventListener("scroll", dismissProjectActions, true);
     }
   });
 
-  $("#refresh-button").addEventListener("click", () => refreshAndPoll(true));
+  async function openProject(id) {
+    if (!state.projects.some((item) => item.project.id === id)) {
+      try {
+        await loadProjects();
+      } catch (error) {
+        notice(error.message, "error");
+        return;
+      }
+      if (!state.projects.some((item) => item.project.id === id)) {
+        notice("Project no longer available. Refresh the project list.", "error");
+        return;
+      }
+    }
+    selectProject(id, true);
+  }
+
+  function editProject(project) {
+    notice("");
+    pendingProject = { project, action: project ? "edit" : "create" };
+    $("#project-title").textContent = project ? "Edit project" : "New project";
+    $("#project-save").textContent = project ? "Save changes" : "Create project";
+    $("#project-error").textContent = "";
+    $("#project-name").value = project?.name || "";
+    $("#project-client").value = project?.client || "";
+    $("#project-description").value = project?.description || "";
+    projectDialog.showModal();
+  }
+
+  async function confirmProject(project, action) {
+    notice("");
+    const removing = action === "delete";
+    const label = { archive: "Archive project", restore: "Restore project", delete: "Delete permanently" }[action];
+    const pending = { project, action };
+    pendingProject = pending;
+    $("#project-confirm-title").textContent = label + "?";
+    $("#project-confirm-description").textContent = {
+      archive: `${project.name} will be removed from the project selector. All data will be preserved. You can restore it from Archived.`,
+      restore: `${project.name} will be available in the project selector again.`,
+      delete: `This will permanently delete ${project.name}, its history and all associated results and files. This cannot be undone.`,
+    }[action];
+    $("#project-confirm-error").textContent = "";
+    $("#project-confirm").className = removing ? "danger" : "primary";
+    $("#project-confirm").textContent = removing ? "Delete project" : label;
+    $("#project-confirm").disabled = removing;
+    $("#project-confirm-field").hidden = true;
+    $("#project-confirm-name").value = "";
+    $("#project-summary").hidden = true;
+    confirmDialog.showModal();
+    if (!removing) return;
+    try {
+      const summary = await api(`/api/projects/${encodeURIComponent(project.id)}/deletion-summary`);
+      if (pending !== pendingProject || !confirmDialog.open) return;
+      if (summary.name !== project.name) throw new Error("Project name changed. Refresh the project list.");
+      const list = $("#project-summary");
+      list.replaceChildren();
+      for (const [field, title] of [["rules", "Scope rules"], ["assets", "Assets"], ["jobs", "Scan jobs"], ["findings", "Findings"]]) {
+        append(list, el("dt", title), el("dd", countLabel.format(summary[field])));
+      }
+      list.hidden = false;
+      $("#project-confirm-field label").textContent = `Type ${project.name} to confirm deletion`;
+      $("#project-confirm-field").hidden = false;
+      $("#project-confirm-name").focus();
+    } catch (error) {
+      if (pending === pendingProject) $("#project-confirm-error").textContent = error.message;
+    }
+  }
+
+  $("#project-confirm-name").addEventListener("input", (event) => {
+    $("#project-confirm").disabled = event.target.value !== pendingProject?.project?.name;
+  });
+  for (const button of $$("[data-project-cancel]")) {
+    button.addEventListener("click", () => button.closest("dialog").close());
+  }
+  for (const button of $$("#new-project-button, #projects-create")) {
+    button.addEventListener("click", () => editProject(null));
+  }
+  for (const dialog of [projectDialog, confirmDialog]) {
+    dialog.addEventListener("cancel", (event) => {
+      if (dialog.hasAttribute("aria-busy")) event.preventDefault();
+    });
+    dialog.querySelector("form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const user = state.me;
+      const { project, action } = pendingProject;
+      const submit = dialog.querySelector('[type="submit"]');
+      if (submit.disabled) return;
+      const errorNode = dialog.querySelector(".error");
+      const path = project ? "/api/projects/" + encodeURIComponent(project.id) : "/api/projects";
+      const options = { method: "POST" };
+      let suffix = "";
+      if (dialog === projectDialog) {
+        if (project) options.method = "PUT";
+        options.body = { name: $("#project-name").value, client: $("#project-client").value, description: $("#project-description").value };
+      } else if (action === "delete") {
+        options.method = "DELETE";
+        options.body = { confirmation: $("#project-confirm-name").value };
+      } else suffix = "/" + action;
+      dialog.setAttribute("aria-busy", "true");
+      for (const control of dialog.querySelectorAll("button, input, textarea")) control.disabled = true;
+      errorNode.textContent = "";
+      let result;
+      try {
+        result = await api(path + suffix, options);
+      } catch (error) {
+        errorNode.textContent = error.message;
+        return;
+      } finally {
+        dialog.removeAttribute("aria-busy");
+        for (const control of dialog.querySelectorAll("button, input, textarea")) control.disabled = false;
+      }
+      if (state.me !== user) return;
+      dialog.close();
+      try {
+        await loadProjects();
+        if (state.me !== user) return;
+        if (action === "create") await openProject(result.project.id);
+        else if (state.view === "projects") await refreshAndPoll(true);
+      } catch (error) {
+        notice("Change saved. Could not refresh projects. " + error.message, "error");
+        return;
+      }
+      const message = { create: "Project created. Add and approve scope before submitting scans.", edit: "Project updated.",
+        archive: "Project archived.", restore: "Project restored.", delete: "Project deleted." }[action];
+      notice(result.warning || message, result.warning ? "error" : "success");
+    });
+  }
+
+  $("#project-select").addEventListener("change", (event) => {
+    const id = event.target.value;
+    selectProject(id, Boolean(id) && state.view === "projects");
+  });
+
+  $("#refresh-button").addEventListener("click", async () => {
+    if (state.view === "projects") {
+      try { await loadProjects(); }
+      catch (error) { notice(error.message, "error"); return; }
+    }
+    refreshAndPoll(true);
+  });
 
   function updateScopeControls() {
     const editable = Boolean(state.scope) && state.me?.role !== "viewer" && !state.scopeSaving;

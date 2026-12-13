@@ -51,9 +51,14 @@
 | `GET /settings/providers` | admin | провайдеры, приложения, состояние и последние четыре символа сохранённых ключей |
 | `PUT /settings/providers/{id}` | admin | `{"key":"..."}` добавляет или заменяет ключ, возвращает `204` |
 | `POST /settings/wordlists` | admin | `{"name":"Internal DNS","contents":"www\napi\n"}` создаёт словарь, возвращает `201` и метаданные |
-| `GET /projects` | viewer | пагинация проектов |
+| `GET /projects?archived=false&q=` | viewer | активные проекты по умолчанию, поиск по имени и клиенту, пагинация |
 | `POST /projects` | analyst | создать проект и черновик scope |
 | `GET /projects/{id}` | viewer | проект, текущий scope, история ревизий |
+| `PUT /projects/{id}` | analyst | заменить имя, клиента и описание активного проекта |
+| `POST /projects/{id}/archive` | analyst | архивировать активный проект |
+| `POST /projects/{id}/restore` | analyst | вернуть архивный проект в активные |
+| `GET /projects/{id}/deletion-summary` | admin | имя архивного проекта, число правил Scope, Assets, заданий и Findings |
+| `DELETE /projects/{id}` | admin | окончательно удалить архивный проект с подтверждением имени |
 | `GET /projects/{id}/scope?version=` | viewer | текущая или историческая ревизия |
 | `PUT /projects/{id}/scope` | analyst | новая ревизия scope |
 | `POST /projects/{id}/scope/{version}/approve` | analyst | утвердить ревизию |
@@ -80,7 +85,7 @@
 | `GET /projects/{id}/reports/{json|csv|discovery-json|discovery-csv}` | viewer | снимок отчёта; discovery-* — аддитивный расширенный вариант |
 | `GET/POST /users`, `PATCH /users/{id}`, `GET /audit` | admin | пользователи и аудит |
 
-`{id}` проекта принимает стабильный ID или имя проекта для удобства CLI; ответы всегда содержат стабильный ID.
+Для редактирования, архивирования, восстановления, сводки перед удалением и удаления используйте стабильный ID проекта. Остальные маршруты проекта принимают также имя активного проекта для удобства CLI.
 
 ## Пагинация и фильтры
 
@@ -109,6 +114,14 @@ Origin: https://lastest.example.internal
  "scope":{"id":"scr_...","version":1,"status":"draft","rules":[]},
  "next":"edit and approve scope before submitting jobs"}
 ```
+
+## Управление проектами
+
+`GET /api/projects?archived=true` возвращает архив. Поля `active_count` и `archived_count` отражают число совпадений с фильтром `q` до пагинации. Поле `total` относится к выбранному списку. У каждого элемента есть `archived`, `scope_status`, `scope_version`, `active_jobs` и объект `project`.
+
+`PUT` принимает те же поля, что и создание. Пропущенные `client` и `description` очищаются. Имя остаётся зарезервированным и в архиве. Переименование сохраняет ID проекта. Для `archive` и `restore` тело не требуется.
+
+Для `DELETE` передайте JSON `{"confirmation":"client-a"}` с точным именем архивного проекта. Ошибка имени возвращает `400 confirmation_mismatch`, неподходящий статус проекта — `409 project_state`, незавершённые задания при архивации или удалении — `409 project_busy`. Изменения возвращают `200` с полем `id`. Если после удаления записей не удалось очистить файлы проекта, ответ также содержит `warning`, а журнал сервера — ID проекта и каталог для проверки.
 
 ## Scope
 

@@ -120,7 +120,6 @@ impl Db {
             .project_by_id(project_id)
             .map_err(EnqueueError::Other)?
             .ok_or(EnqueueError::ProjectNotFound)?;
-        let _ = &project;
         if let Some(key) = idempotency_key {
             let conn = self.connect().map_err(EnqueueError::Other)?;
             let existing = conn
@@ -163,7 +162,8 @@ impl Db {
             "INSERT INTO jobs(id, project_id, task_type, params, status, scope_revision_id,
                               scope_version, idempotency_key, created_by, created_at, result,
                               counters, chain_run_id, chain_order)
-             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, '{}', '{}', ?10, ?11)",
+             SELECT ?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, '{}', '{}', ?10, ?11
+             FROM projects WHERE id = ?2 AND archived = 0",
             params![
                 job.id,
                 job.project_id,
@@ -178,6 +178,10 @@ impl Db {
                 job.chain_order
             ],
         );
+        // Check at insertion so an archive committed after the lookup cannot race submission.
+        if matches!(inserted, Ok(0)) {
+            return Err(EnqueueError::ProjectNotFound);
+        }
         if let Err(err) = inserted {
             // A concurrent idempotent submission may have won the unique index.
             if idempotency_key.is_some() {

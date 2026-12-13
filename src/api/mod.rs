@@ -256,7 +256,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             )),
         )
         .route("/api/projects", get(projects::list).post(projects::create))
-        .route("/api/projects/{id}", get(projects::get_one))
+        .route(
+            "/api/projects/{id}",
+            get(projects::get_one)
+                .put(projects::edit)
+                .delete(projects::delete),
+        )
+        .route("/api/projects/{id}/archive", post(projects::archive))
+        .route("/api/projects/{id}/restore", post(projects::restore))
+        .route(
+            "/api/projects/{id}/deletion-summary",
+            get(projects::deletion_summary),
+        )
         .route(
             "/api/projects/{id}/scope",
             get(projects::get_scope).put(projects::put_scope),

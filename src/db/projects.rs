@@ -391,3 +391,186 @@ impl Db {
             .context("scope revision disappeared")
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("Project not found.")]
+    Missing,
+    #[error("Project status has changed. Refresh the project list.")]
+    State,
+    #[error("Finish or cancel queued and running jobs first.")]
+    Busy,
+    #[error("A project with this name already exists, possibly in the archive.")]
+    Duplicate,
+    #[error("Type the exact project name to confirm deletion.")]
+    Confirmation,
+    #[error(transparent)]
+    Storage(#[from] anyhow::Error),
+}
+
+impl From<rusqlite::Error> for ProjectError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+pub enum ProjectChange<'a> {
+    Edit {
+        name: &'a str,
+        client: &'a str,
+        description: &'a str,
+    },
+    Archive,
+    Restore,
+    Delete {
+        confirmation: &'a str,
+    },
+}
+
+impl Db {
+    pub fn active_project(&self, key: &str) -> Result<Option<Project>> {
+        let conn = self.connect()?;
+        Ok(conn.query_row(
+            "SELECT id, name, client, description, created_at, updated_at, source, source_project_id
+             FROM projects WHERE archived = 0 AND id = COALESCE(
+                (SELECT id FROM projects WHERE id = ?1), (SELECT id FROM projects WHERE name = ?1)
+             )",
+            [key], map_project,
+        ).optional()?)
+    }
+
+    pub fn project_page(
+        &self,
+        archived: bool,
+        search: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<(Vec<serde_json::Value>, i64, i64)> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let (active, archived_count) = tx.query_row(
+            "SELECT COUNT(*) FILTER (WHERE archived = 0), COUNT(*) FILTER (WHERE archived = 1)
+             FROM projects WHERE instr(lower(name), lower(?1)) OR instr(lower(client), lower(?1))",
+            [search],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT p.id, p.name, p.client, p.description, p.created_at, p.updated_at, p.source,
+                    p.source_project_id, s.version, s.status,
+                    (SELECT COUNT(*) FROM jobs j WHERE j.project_id = p.id AND j.archived = 0
+                        AND j.status IN ('queued','running'))
+             FROM projects p LEFT JOIN scope_revisions s ON s.id = (
+                SELECT id FROM scope_revisions WHERE project_id = p.id ORDER BY version DESC LIMIT 1
+             )
+             WHERE p.archived = ?1 AND (instr(lower(p.name), lower(?2)) OR instr(lower(p.client), lower(?2)))
+             ORDER BY p.name COLLATE NOCASE, p.id LIMIT ?3 OFFSET ?4")?;
+        let items = stmt
+            .query_map(params![archived, search, limit, offset], |row| {
+                Ok(serde_json::json!({
+                    "project": map_project(row)?,
+                    "scope_version": row.get::<_,Option<i64>>(8)?,
+                    "scope_status": row.get::<_,Option<String>>(9)?,
+                    "active_jobs": row.get::<_,i64>(10)?,
+                    "archived": archived
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((items, active, archived_count))
+    }
+
+    pub fn deletion_summary(&self, id: &str) -> Result<Option<serde_json::Value>> {
+        Ok(self
+            .connect()?
+            .query_row(
+                "SELECT name, (SELECT json_array_length(rules) FROM scope_revisions
+                WHERE project_id = ?1 ORDER BY version DESC LIMIT 1),
+                (SELECT COUNT(*) FROM assets WHERE project_id = ?1),
+                (SELECT COUNT(*) FROM jobs WHERE project_id = ?1),
+                (SELECT COUNT(*) FROM findings WHERE project_id = ?1)
+             FROM projects WHERE id = ?1 AND archived = 1",
+                [id],
+                |row| {
+                    Ok(serde_json::json!({
+                        "name": row.get::<_,String>(0)?,
+                        "rules": row.get::<_,Option<i64>>(1)?.unwrap_or_default(),
+                        "assets": row.get::<_,i64>(2)?,
+                        "jobs": row.get::<_,i64>(3)?,
+                        "findings": row.get::<_,i64>(4)?
+                    }))
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn change_project(
+        &self,
+        id: &str,
+        change: ProjectChange<'_>,
+        actor: &str,
+    ) -> Result<(), ProjectError> {
+        use ProjectChange::*;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (old_name, archived) = tx
+            .query_row(
+                "SELECT name, archived FROM projects WHERE id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .ok_or(ProjectError::Missing)?;
+        if archived != matches!(change, Restore | Delete { .. }) {
+            return Err(ProjectError::State);
+        }
+        if matches!(change, Archive | Delete { .. }) && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE project_id = ?1 AND archived = 0 AND status IN ('queued','running'))",
+            [id], |row| row.get::<_,bool>(0))? {
+            return Err(ProjectError::Busy);
+        }
+        let mut details = serde_json::json!({"name": old_name});
+        let action = match change {
+            Edit {
+                name,
+                client,
+                description,
+            } => {
+                let name = validate_project_name(name)
+                    .map_err(|e| ProjectError::Invalid(e.to_string()))?;
+                if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1 AND id != ?2)",
+                    params![name, id],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    return Err(ProjectError::Duplicate);
+                }
+                tx.execute("UPDATE projects SET name=?1, client=?2, description=?3, updated_at=?4 WHERE id=?5",
+                    params![name,client.trim(),description.trim(),now_rfc3339(),id])?;
+                details["new_name"] = name.into();
+                "project.update"
+            }
+            Archive | Restore => {
+                tx.execute(
+                    "UPDATE projects SET archived=?1, updated_at=?2 WHERE id=?3",
+                    params![!archived, now_rfc3339(), id],
+                )?;
+                if archived {
+                    "project.restore"
+                } else {
+                    "project.archive"
+                }
+            }
+            Delete { confirmation } => {
+                if confirmation != old_name {
+                    return Err(ProjectError::Confirmation);
+                }
+                tx.execute("DELETE FROM projects WHERE id=?1", [id])?;
+                "project.delete"
+            }
+        };
+        super::insert_audit(&tx, actor, action, "project", Some(id), &details)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
