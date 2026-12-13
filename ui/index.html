@@ -161,7 +161,7 @@
         </div>
         <div class="view-heading" data-view-heading="assets" hidden>
           <h1 id="assets-title">Assets</h1>
-          <p>Hosts, IP addresses and URLs discovered in this project.</p>
+          <p>Hosts, IP addresses, URLs and scanned ports in this project.</p>
         </div>
         <div class="view-heading" data-view-heading="findings" hidden>
           <h1 id="findings-title">Findings</h1>
@@ -239,7 +239,10 @@
               <div id="dashboard-http"></div>
             </section>
             <section class="panel dashboard-ports">
-              <h2>Ports</h2>
+              <header class="panel-heading">
+                <h2>Open ports</h2>
+                <a href="#assets/ports" class="text-action">View all ports <svg class="icon" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
+              </header>
               <div id="dashboard-ports"></div>
             </section>
             <section class="panel dashboard-coverage">
@@ -326,6 +329,7 @@
           <button id="assets-tab-hosts" type="button" role="tab" aria-selected="true" aria-controls="assets-panel-hosts" data-assets-tab="hosts">Hosts and IP addresses</button>
           <button id="assets-tab-candidates" type="button" role="tab" aria-selected="false" aria-controls="assets-panel-candidates" data-assets-tab="candidates" tabindex="-1">Discovery candidates</button>
           <button id="assets-tab-urls" type="button" role="tab" aria-selected="false" aria-controls="assets-panel-urls" data-assets-tab="urls" tabindex="-1">URLs</button>
+          <button id="assets-tab-ports" type="button" role="tab" aria-selected="false" aria-controls="assets-panel-ports" data-assets-tab="ports" tabindex="-1">Port Scanning</button>
         </div>
         <section id="assets-panel-hosts" class="panel" role="tabpanel" aria-labelledby="assets-tab-hosts" tabindex="0">
           <h2>Hosts and IP addresses</h2>
@@ -372,6 +376,24 @@
           <div id="provider-catalog" class="muted"></div>
         </section>
         <section id="assets-panel-urls" class="panel" role="tabpanel" aria-labelledby="assets-tab-urls" tabindex="0" hidden><h2>URLs</h2><div id="assets-urls"></div></section>
+        <section id="assets-panel-ports" class="panel" role="tabpanel" aria-labelledby="assets-tab-ports" tabindex="0" hidden>
+          <header class="panel-heading">
+            <h2>Port Scanning</h2>
+            <select id="ports-status" aria-label="Filter by latest port status">
+              <option value="">All statuses</option>
+              <option value="open">open</option>
+              <option value="candidate">candidate</option>
+              <option value="closed">closed</option>
+            </select>
+          </header>
+          <p id="ports-error" class="error" role="alert"></p>
+          <div id="ports-inventory" aria-live="polite"></div>
+          <nav class="assets-pagination" aria-label="Port pages">
+            <button id="ports-previous" type="button">Previous</button>
+            <span id="ports-page-status" role="status"></span>
+            <button id="ports-next" type="button">Next</button>
+          </nav>
+        </section>
       </section>
 
       <section data-view="findings" class="view" hidden aria-labelledby="findings-title">

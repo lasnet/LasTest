@@ -292,6 +292,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(discovery::export),
         )
         .route("/api/projects/{id}/assets", get(assets::list))
+        .route("/api/projects/{id}/assets/ports", get(assets::ports))
+        .route(
+            "/api/projects/{id}/assets/ports/history",
+            get(assets::port_history),
+        )
         .route("/api/projects/{id}/assets/urls", get(assets::urls))
         .route("/api/projects/{id}/assets/targets", get(assets::targets))
         .route(

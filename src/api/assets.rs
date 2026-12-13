@@ -269,3 +269,70 @@ pub async fn export(
     )
         .into_response())
 }
+
+const PORT_PAGE_SIZE: u32 = 10;
+
+#[derive(Deserialize)]
+pub struct PortsQuery {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    offset: u32,
+}
+
+pub async fn ports(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<PortsQuery>,
+) -> ApiResult {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Viewer)?;
+    let project = resolve_project(&state, &id)?;
+    if !matches!(query.status.as_str(), "" | "open" | "candidate" | "closed") {
+        return Err(ApiError::bad_request(
+            "invalid_status",
+            "expected open, candidate or closed",
+        ));
+    }
+    let (items, total) = state
+        .db
+        .port_inventory(&project.id, &query.status, PORT_PAGE_SIZE, query.offset)
+        .map_err(ApiError::internal)?;
+    Ok(Json(paged(items, total, PORT_PAGE_SIZE, query.offset)))
+}
+
+#[derive(Deserialize)]
+pub struct PortHistoryQuery {
+    ip: std::net::IpAddr,
+    port: u16,
+    #[serde(default)]
+    offset: u32,
+}
+
+pub async fn port_history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<PortHistoryQuery>,
+) -> ApiResult {
+    let session = authenticate(&state, &headers)?;
+    require(&session, Role::Viewer)?;
+    let project = resolve_project(&state, &id)?;
+    let (items, total, open_count) = state
+        .db
+        .port_history(
+            &project.id,
+            &query.ip.to_string(),
+            query.port,
+            PORT_PAGE_SIZE,
+            query.offset,
+        )
+        .map_err(ApiError::internal)?;
+    if total == 0 {
+        return Err(ApiError::not_found("port not found in this project"));
+    }
+    let mut page = paged(items, total, PORT_PAGE_SIZE, query.offset);
+    page["open_count"] = json!(open_count);
+    Ok(Json(page))
+}

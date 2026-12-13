@@ -9,6 +9,9 @@
     dashboard: null,
     assets: null,
     assetUrls: null,
+    ports: null,
+    portsOffset: 0,
+    portsLoading: false,
     assetsQuery: "",
     assetsOffset: 0,
     assetsLoading: false,
@@ -53,9 +56,9 @@
   const dateLabel = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" });
   const timeLabel = new Intl.DateTimeFormat("en-GB", { timeStyle: "medium", timeZone: "UTC" });
   const countLabel = new Intl.NumberFormat("en");
-  const dateColumns = new Set(["Time", "Finished", "Observed", "First seen", "Last seen", "Created", "Approved", "Last checked"]);
-  const numberColumns = new Set(["HTTP status", "Port", "Evaluated", "Findings", "Not applicable", "Entries", "Working"]);
-  const wrapColumns = new Set(["URL", "Value", "Reason", "Title", "Asset", "Entity"]);
+  const dateColumns = new Set(["Time", "Finished", "Observed", "First seen", "Last seen", "Created", "Approved", "Last checked", "Last scan"]);
+  const numberColumns = new Set(["HTTP status", "Port", "Evaluated", "Findings", "Not applicable", "Entries", "Working", "Scans", "Times open"]);
+  const wrapColumns = new Set(["Result", "URL", "Value", "Reason", "Title", "Asset", "Entity"]);
   const severityStyles = { critical: "bad", high: "bad", medium: "warn" };
   const assetMetrics = [["Hosts", "hosts"], ["IP addresses", "ips"], ["URLs", "urls"]];
   const dashboardMetrics = [...assetMetrics, ["Open ports", "open_ports"], ["Findings", "findings"], ["Jobs", "jobs"]];
@@ -195,7 +198,7 @@
   }
 
   const resources = new Map();
-  const projectResources = ["dashboard", "scope", "jobs", "assets", "asset-urls", "candidates", "target-catalog", "proxy-availability"];
+  const projectResources = ["dashboard", "scope", "jobs", "assets", "asset-urls", "ports", "candidates", "target-catalog", "proxy-availability"];
   const dataMaxAge = 30_000;
 
   function invalidateResources(...names) {
@@ -406,6 +409,11 @@
     state.project = state.projects.find((item) => item.project.id === id)?.project || null;
     state.assets = null;
     state.assetUrls = null;
+    state.ports = null;
+    state.portsOffset = 0;
+    state.portsLoading = false;
+    $("#ports-status").value = "";
+    $("#ports-error").textContent = "";
     state.assetsQuery = "";
     state.assetsOffset = 0;
     state.assetsLoading = false;
@@ -741,13 +749,13 @@
 
   const projectRenderers = [
     renderDashboard, renderScope, renderScopeHistory, renderScanModules, renderJobs, renderAssets,
-    renderCandidates, renderAssetUrls, renderFindings,
+    renderCandidates, renderAssetUrls, renderPorts, renderFindings,
   ];
   const projectPanels = [
     "dashboard-empty", "dashboard-metrics", "dashboard-asset-chart", "dashboard-jobs", "dashboard-availability",
     "dashboard-worker", "dashboard-http", "dashboard-ports", "dashboard-coverage",
     "scope-rules", "scope-history", "jobs-list", "asset-detail-content", "candidate-detail-content",
-    "assets-inventory", "candidates-inventory", "assets-urls", "findings-summary", "findings-table",
+    "assets-inventory", "candidates-inventory", "assets-urls", "ports-inventory", "findings-summary", "findings-table",
   ];
   const sectionRenderers = {
     dashboard: [renderDashboard],
@@ -756,6 +764,7 @@
     "assets/hosts": [renderAssets],
     "assets/candidates": [renderCandidates, renderProviderCatalog],
     "assets/urls": [renderAssetUrls],
+    "assets/ports": [renderPorts],
     findings: [renderFindings],
     users: [renderUsers, renderAudit],
     proxies: [renderProxies],
@@ -789,6 +798,7 @@
     "assets/hosts": [loadAssets],
     "assets/candidates": [loadCandidates, loadTaskTypes],
     "assets/urls": [loadAssetUrls],
+    "assets/ports": [loadPorts],
     findings: [loadDashboard],
     users: [loadAdmin],
     proxies: [loadProxies],
@@ -845,7 +855,7 @@
   }
 
   function invalidateJobResults() {
-    invalidateResources("jobs", "dashboard", "assets", "asset-urls", "candidates");
+    invalidateResources("jobs", "dashboard", "assets", "asset-urls", "ports", "candidates");
   }
 
   function loadDashboard(force = false) {
@@ -865,7 +875,8 @@
         worker: value.worker,
         availability: value.availability,
         http: (value.recent_http || []).map(({ url, source, observed_at, data }) => ({ url, source, observed_at, code: data?.status_code })),
-        ports: (value.recent_ports || []).map(({ ip, data }) => ({ ip, port: data?.port, status: data?.state, service: data?.service })),
+        ports: (value.recent_ports || []).filter(({ data }) => data?.state === "open")
+          .map(({ ip, data }) => ({ ip, port: data.port, status: data.state, service: data.service })),
         coverage: value.web_check_coverage || [],
       };
       markForRender(renderDashboard);
@@ -1283,15 +1294,14 @@
       return row.url;
     })]);
 
-    renderPanel("dashboard-ports", dashboard.ports, () => [table(["IP", "Port", "State", "Service"], dashboard.ports, (row, column) => {
-      if (column === "IP") return row.ip;
-      if (column === "Port") return row.port ?? "";
-      if (column === "State") {
-        const status = row.status;
-        return status ? el("span", status, `badge ${status === "open" ? "ok" : status === "timeout" ? "warn" : ""}`) : "";
-      }
-      return row.service || "";
-    })]);
+    renderPanel("dashboard-ports", dashboard.ports, () => [dashboard.ports.length
+      ? table(["IP", "Port", "State", "Service"], dashboard.ports, (row, column) => {
+          if (column === "IP") return row.ip;
+          if (column === "Port") return row.port;
+          if (column === "State") return portBadge(row.status);
+          return row.service;
+        })
+      : el("p", "No open ports.", "empty")]);
 
     renderPanel("dashboard-coverage", dashboard.coverage, () => [table(["Rule", "Version", "Severity", "Evaluated", "Findings", "Not applicable"], dashboard.coverage, (row, column) => {
       const map = {
@@ -1409,6 +1419,134 @@
       state.assetUrls = value.items;
       markForRender(renderAssetUrls);
     }, { force });
+  }
+
+  function portBadge(status) {
+    return el("span", status, status === "open" ? "badge ok" : status === "candidate" ? "badge warn" : "badge");
+  }
+
+  function loadPorts(force = false) {
+    if (!state.projectId) return;
+    const params = new URLSearchParams({ status: $("#ports-status").value, offset: state.portsOffset });
+    return loadResource("ports", `/api/projects/${encodeURIComponent(state.projectId)}/assets/ports?${params}`, (page) => {
+      if (page.offset && !page.items.length) {
+        state.portsOffset = Math.floor(Math.max(0, page.total - 1) / page.limit) * page.limit;
+        return loadPorts();
+      }
+      if (sameContent(state.ports, page)) return;
+      state.ports = page;
+      markForRender(renderPorts);
+    }, {
+      force,
+      onStart() {
+        $("#ports-error").textContent = "";
+        state.portsLoading = true;
+        updatePortsStatus();
+      },
+      onError(error) {
+        $("#ports-error").textContent = error.message;
+        state.ports = null;
+        markForRender(renderPorts);
+      },
+      onFinish() {
+        state.portsLoading = false;
+        updatePortsStatus();
+      },
+    });
+  }
+
+  function portPageLabel({ offset, limit, total }) {
+    return total ? `${offset + 1}–${Math.min(offset + limit, total)} of ${total}` : "0 records";
+  }
+
+  function updatePortsStatus() {
+    const page = state.ports;
+    const disabled = !page || state.portsLoading;
+    $("#ports-inventory").setAttribute("aria-busy", String(state.portsLoading));
+    $("#ports-previous").disabled = disabled || page.offset === 0;
+    $("#ports-next").disabled = disabled || page.offset + page.limit >= page.total;
+    $("#ports-page-status").textContent = state.portsLoading ? "Loading…" : page ? portPageLabel(page) : "";
+  }
+
+  function renderPorts() {
+    const node = $("#ports-inventory");
+    const page = state.ports;
+    $("#ports-status").disabled = !state.projectId;
+    updatePortsStatus();
+    if (!state.projectId) return node.replaceChildren(el("p", "Select a project.", "empty"));
+    if (!page) return node.replaceChildren(el("p", $("#ports-error").textContent ? "" : "Loading ports…", "empty"));
+    if (!page.items.length) {
+      const status = $("#ports-status").value;
+      return node.replaceChildren(el("p", status ? `No ports with status ${status}.` : "No port scans recorded.", "empty"));
+    }
+    node.replaceChildren(table(["IP address", "Port", "Status", "Last scan", "Scans", "Times open", "Actions"], page.items, (row, column) => {
+      if (column === "IP address") return row.ip;
+      if (column === "Port") return row.data.port;
+      if (column === "Status") return portBadge(row.status);
+      if (column === "Last scan") return row.observed_at;
+      if (column === "Scans") return row.scans;
+      if (column === "Times open") return row.open_count;
+      const details = el("button", "Details", "link");
+      details.type = "button";
+      details.setAttribute("aria-label", `Details for ${row.ip} port ${row.data.port}`);
+      details.addEventListener("click", () => openPortHistory(row.ip, row.data.port));
+      return details;
+    }));
+  }
+
+  function portScanDetails({ status, data }) {
+    const cell = el("div");
+    const notes = [];
+    if (data.state !== status) notes.push(data.state);
+    if (data.duration_ms != null) notes.push(`${data.duration_ms} ms`);
+    if (data.service) notes.push([data.service, data.product, data.version].filter(Boolean).join(" "));
+    if (data.via_proxy) notes.push(`Via ${data.via_proxy}`);
+    if (data.proxy_source) notes.push(`SOCKS (${data.proxy_source})`);
+    if (data.open_votes != null || data.votes != null) notes.push(`${data.open_votes ?? data.votes} successful`);
+    if (data.closed_votes != null) notes.push(`${data.closed_votes} refused`);
+    if (data.proxy_failures != null) notes.push(`${data.proxy_failures} proxy errors`);
+    if (typeof data.attempts === "number") notes.push(`${data.attempts} attempts`);
+    if (data.verification) notes.push(`Second pass: ${data.verification.open_votes} of ${data.verification.confirmations} required confirmations`);
+    if (data.imported) notes.push("Imported");
+    notes.push(data.closed_basis?.replaceAll("_", " "), data.reason, data.error);
+    cell.textContent = notes.filter(Boolean).join(" · ");
+    if (Array.isArray(data.attempts) && data.attempts.length) {
+      const details = el("details", null, "port-attempts");
+      const list = el("ul");
+      for (const attempt of data.attempts) {
+        list.appendChild(el("li", [`Pass ${attempt.stage}`, attempt.proxy, attempt.outcome, attempt.error].filter(Boolean).join(" · ")));
+      }
+      append(details, el("summary", `Connection attempts (${data.attempts.length})`), list);
+      cell.appendChild(details);
+    }
+    return cell.hasChildNodes() ? cell : "—";
+  }
+
+  function openPortHistory(ip, port, offset = 0) {
+    const params = new URLSearchParams({ ip, port, offset });
+    const title = `${ip.includes(":") ? `[${ip}]` : ip}:${port} / TCP`;
+    return showAssetDetail(title, `ports/history?${params}`, (page) => {
+      const content = $("#asset-detail-content");
+      const summary = el("p", `Scans: ${page.total} · Times open: ${page.open_count}`);
+      const history = table(["Time", "Status", "Source", "Result"], page.items, (row, column) => {
+        if (column === "Time") return row.observed_at;
+        if (column === "Status") return portBadge(row.status);
+        if (column === "Source") return row.source;
+        return portScanDetails(row);
+      });
+      content.replaceChildren(summary, el("h3", "Scan history"), history);
+      if (page.total <= page.limit) return;
+      const nav = el("nav", null, "assets-pagination");
+      nav.setAttribute("aria-label", "Scan history pages");
+      const previous = el("button", "Previous");
+      const next = el("button", "Next");
+      previous.disabled = page.offset === 0;
+      next.disabled = page.offset + page.limit >= page.total;
+      previous.addEventListener("click", () => openPortHistory(ip, port, page.offset - page.limit));
+      next.addEventListener("click", () => openPortHistory(ip, port, page.offset + page.limit));
+      append(nav, previous, el("span", portPageLabel(page)), next);
+      content.appendChild(nav);
+    });
   }
 
   async function downloadAssets(format) {
@@ -1632,19 +1770,30 @@
     add.dataset.host = candidate.hostname || "";
   }
 
-  async function openAssetDetail(assetId) {
+  function openAssetDetail(assetId) {
+    return showAssetDetail("Asset details", encodeURIComponent(assetId), (value) => renderAssetDetail(value.asset));
+  }
+
+  async function showAssetDetail(title, path, render) {
     if (!state.projectId) return;
     const projectId = state.projectId;
     const request = ++state.assetDetailRequest;
+    $("#asset-detail-title").textContent = title;
     $("#asset-detail-error").textContent = "";
     $("#asset-detail-content").replaceChildren(el("p", "Loading asset details…", "empty"));
-    $("#asset-detail-dialog").showModal();
+    const dialog = $("#asset-detail-dialog");
+    if (!dialog.open) dialog.showModal();
+    else $("#close-asset-detail").focus();
+    dialog.scrollTop = 0;
     try {
-      const value = await api(`/api/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(assetId)}`);
+      const value = await api(`/api/projects/${encodeURIComponent(projectId)}/assets/${path}`);
       if (projectId !== state.projectId || request !== state.assetDetailRequest || !$("#asset-detail-dialog").open) return;
-      renderAssetDetail(value.asset);
+      render(value);
     } catch (error) {
-      if (projectId === state.projectId && request === state.assetDetailRequest) $("#asset-detail-error").textContent = error.message;
+      if (projectId === state.projectId && request === state.assetDetailRequest) {
+        clear($("#asset-detail-content"));
+        $("#asset-detail-error").textContent = error.message;
+      }
     }
   }
 
@@ -3347,6 +3496,20 @@
   for (const format of ["json", "csv"]) $("#candidates-export-" + format).addEventListener("click", () => downloadCandidates(format));
   $("#close-candidate-detail").addEventListener("click", () => $("#candidate-detail-dialog").close());
   $("#close-asset-detail").addEventListener("click", () => $("#asset-detail-dialog").close());
+  $("#ports-status").addEventListener("change", () => {
+    state.portsOffset = 0;
+    state.ports = null;
+    markForRender(renderPorts);
+    loadPorts();
+  });
+  $("#ports-previous").addEventListener("click", () => {
+    state.portsOffset = state.ports.offset - state.ports.limit;
+    loadPorts();
+  });
+  $("#ports-next").addEventListener("click", () => {
+    state.portsOffset = state.ports.offset + state.ports.limit;
+    loadPorts();
+  });
   $("#candidate-add-scope").addEventListener("click", addCandidateToScope);
   $("#assets-previous").addEventListener("click", () => { state.assetsOffset = Math.max(0, state.assetsOffset - 10); loadAssets(); });
   $("#assets-next").addEventListener("click", () => { state.assetsOffset += 10; loadAssets(); });
@@ -3366,7 +3529,7 @@
       await api(`/api/projects/${encodeURIComponent(row.projectId)}/assets/${encodeURIComponent(row.id)}`, { method: "DELETE" });
       $("#delete-asset-dialog").close();
       if (row.projectId === state.projectId) {
-        invalidateResources("assets", "asset-urls", "dashboard", "candidates");
+        invalidateResources("assets", "asset-urls", "ports", "dashboard", "candidates");
         await refreshAndPoll();
       }
       notice(row.kind === "host" ? "Host deleted. IP records are preserved." : "IP address deleted.", "info");

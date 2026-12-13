@@ -41,8 +41,6 @@ pub async fn dashboard(
         .map_err(ApiError::internal)?;
     let mut counts = serde_json::Map::new();
     let mut sources: BTreeMap<String, u64> = BTreeMap::new();
-    let mut open_ports = 0u64;
-    let mut candidate_ports = 0u64;
     let mut severity = BTreeMap::new();
     for observation in &observations {
         if let Some(value) = counts.get_mut(&observation.kind) {
@@ -52,13 +50,6 @@ pub async fn dashboard(
             counts.insert(observation.kind.clone(), json!(1));
         }
         *sources.entry(observation.source.clone()).or_insert(0) += 1;
-        if observation.kind == "port" {
-            match observation.data.get("state").and_then(Value::as_str) {
-                Some("open") => open_ports += 1,
-                Some("timeout") | Some("error") | Some("candidate") => candidate_ports += 1,
-                _ => {}
-            }
-        }
     }
     for finding in &findings {
         *severity.entry(finding.severity.clone()).or_insert(0) += 1;
@@ -94,18 +85,10 @@ pub async fn dashboard(
             })
         })
         .collect();
-    let recent_ports: Vec<Value> = observations
-        .iter()
-        .filter(|observation| observation.kind == "port")
-        .take(200)
-        .map(|observation| {
-            json!({
-                "ip": observation.asset,
-                "data": observation.data,
-                "observed_at": observation.observed_at
-            })
-        })
-        .collect();
+    let (recent_ports, open_ports) = state
+        .db
+        .port_inventory(&project.id, "open", 200, 0)
+        .map_err(ApiError::internal)?;
     let partial = jobs.iter().any(|job| {
         matches!(
             job.status,
@@ -137,7 +120,6 @@ pub async fn dashboard(
             "observations": observations.len(),
             "findings": findings.len(),
             "open_ports": open_ports,
-            "candidate_ports": candidate_ports,
             "jobs": total_jobs
         },
         "observation_counts": counts,

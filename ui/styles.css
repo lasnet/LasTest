@@ -171,6 +171,11 @@ button.icon-button { width: 34px; min-height: 34px; padding: 0; border-color: tr
 .details-json { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 #candidate-detail-dialog, #asset-detail-dialog { width: min(820px, calc(100vw - 24px)); max-height: calc(100dvh - 40px); overflow-y: auto; }
 #asset-detail-dialog.asset-drawer { position: fixed; inset: 0 0 0 auto; margin: 0; width: min(760px, 100%); max-width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; padding: 24px; }
+#ports-status { width: auto; }
+#assets-panel-ports .panel-heading, .dashboard-ports .panel-heading { flex-wrap: wrap; }
+#asset-detail-title { overflow-wrap: anywhere; }
+.port-attempts summary { cursor: pointer; color: var(--accent); }
+.port-attempts ul { padding-left: 16px; margin: 6px 0; }
 #asset-detail-content h3 { margin: 24px 0 8px; }
 #asset-detail-content p { margin-block: 6px; overflow-wrap: anywhere; }
 .asset-drawer > .scan-dialog-heading { position: sticky; top: -24px; z-index: 1; background: var(--paper); padding-block: 12px; }
@@ -612,6 +617,7 @@ tbody tr:hover { background: var(--canvas); }
   .table-wide tr:last-child { border-bottom: 0; }
   .table-wide td { min-width: 0; padding: 0; border: 0; text-align: left; overflow-wrap: anywhere; }
   .table-wide td:is(:first-child, [data-label="Actions"], [data-label=""]) { grid-column: 1 / -1; }
+  #asset-detail-content .table-wide td[data-label="Result"] { grid-column: 1 / -1; }
   .table-wide td:first-child { font-weight: 600; }
   .table-wide .compact-cell-label { display: block; margin-bottom: 2px; color: var(--muted); font-size: 12px; font-weight: 500; }
   #dashboard-ports .table-wide tr, #dashboard-http .table-wide tr { grid-template-columns: repeat(3, minmax(0, 1fr)); }

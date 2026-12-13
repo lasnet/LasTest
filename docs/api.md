@@ -68,6 +68,8 @@
 | `GET /projects/{id}/dashboard` | viewer | метрики, источники, покрытие правил |
 | `GET /projects/{id}/assets?q=&offset=&technology=&provider=&category=` | viewer | общая таблица хостов и IP, поиск, фильтры, страницы по 10 строк |
 | `GET /projects/{id}/assets/urls` | viewer | до 300 сохранённых URL проекта в порядке канонического адреса, поля `value` и `last_seen` в `items` |
+| `GET /projects/{id}/assets/ports?status=&offset=0` | viewer | последний результат для каждой пары IP и TCP-порт, фильтр по статусу, по 10 строк |
+| `GET /projects/{id}/assets/ports/history?ip=192.0.2.1&port=443&offset=0` | viewer | история пары в проекте, по 10 записей от новых к старым, счётчики за всю историю |
 | `GET /projects/{id}/assets/{asset_id}` | viewer | карточка из сохранённых данных: DNS, HTTP, порты, сеть, candidate, enrichment, classification |
 | `GET /projects/{id}/assets/export/{txt|csv}?q=&technology=&provider=&category=` | viewer | все строки таблицы с учётом поиска и фильтров |
 | `DELETE /projects/{id}/assets/{asset_id}` | analyst | удаление хоста или отдельного IP с аудитом |
@@ -212,7 +214,11 @@ Assets объединяет хосты с их IPv4/IPv6 по сохранённ
 
 Удаление хоста атомарно очищает его запись, наблюдения, URL и находки с точным совпадением имени хоста (без поддоменов). Все IP-записи и наблюдения других хостов сохраняются. Освободившийся IP появляется отдельной строкой. Удаление связанного с хостом IP через API отклоняется с `409 ip_in_use`; отдельный IP можно удалить вместе с его наблюдениями и находками. Успех — `204`, отсутствующий в проекте актив — `404`. Scope, задания и файлы доказательств остаются; будущий запуск или повторный импорт может обнаружить удалённый актив заново. Действия записываются как `asset.delete` и `asset.export`.
 
-`GET /projects/{id}/dashboard` возвращает `data_status` (`empty|partial|ready`), метрики, наблюдения по источникам, HTTP, порты (кандидаты отдельно от подтверждённых), находки, покрытие web-правил и недоступные источники. Данные читаются из SQLite, не из mock.
+`GET /projects/{id}/assets/ports` группирует сохранённые записи `port` и TCP-наблюдения `service`. Фильтр `status` принимает пустое значение, `open`, `candidate` или `closed` и применяется после выбора последнего результата. При равном времени побеждает более поздняя вставка. Каждая строка содержит `ip`, `status`, `observed_at`, `source`, исходный объект `data` с `port` и `state`, число проверок `scans` и число результатов `open_count` со статусом `open`. Неопределённые состояния, включая `timeout` и `error`, получают статус `candidate` с сохранением `data.state`.
+
+`GET /projects/{id}/assets/ports/history` возвращает `items` с полями `observed_at`, `source`, `status` и `data`, а также `total`, `open_count`, `offset` и `limit`. Если у пары нет записей в проекте, сервер отвечает `404`. Время `observed_at` соответствует сохранению наблюдения. Отдельные попытки подключения внутри `data.attempts` не увеличивают число проверок.
+
+`GET /projects/{id}/dashboard` возвращает `data_status` (`empty|partial|ready`), метрики, наблюдения по источникам, HTTP, открытые порты, находки, покрытие web-правил и недоступные источники. В `metrics.open_ports` учитываются уникальные пары IP и TCP-порт с последним статусом `open`, в `recent_ports` попадают до 200 таких пар. Отдельный счётчик `metrics.candidate_ports` убран из сводки. Число кандидатов доступно в `total` при запросе `assets/ports?status=candidate`.
 
 `GET /projects/{id}/reports/json|csv` строит снимок проекта: scope и история, jobs, DNS, HTTP, URL, службы, domain→IP, источники, находки. Аддитивно JSON содержит `candidates`, `enrichment` и `classification` с версиями, временем и provenance. `discovery-json`/`discovery-csv` — отдельный явный расширенный вариант; стандартный CSV/TXT Assets не меняется. CSV нейтрализует внешние значения, начинающиеся с `= + - @`, tab или CR. Отчёты и экспорт не выполняют сетевых запросов и не возвращают секреты или общий кэш провайдеров.
 

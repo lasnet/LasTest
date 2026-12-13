@@ -7,6 +7,7 @@ pub mod assets;
 pub mod discovery;
 pub mod import;
 pub mod jobs;
+pub mod ports;
 pub mod projects;
 pub mod provider_cache;
 pub mod proxies;

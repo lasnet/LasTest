@@ -971,3 +971,115 @@ async fn passive_api_sources_use_saved_keys_and_bound_pagination_to_the_provider
         ]
     );
 }
+
+#[tokio::test]
+async fn port_inventory_filters_latest_results_and_keeps_project_history() {
+    let env = TestEnv::new();
+    let (project, _) = env.project_with_scope("port-history", vec![], false);
+    let (other, _) = env.project_with_scope("other-ports", vec![], false);
+    let ip = "2001:db8::1";
+    let record = |project: &str, time: &str, data: Value| {
+        let service = data.get("service").is_some();
+        env.db
+            .insert_import_observation(
+                project,
+                None,
+                &ImportedObservation {
+                    source: if service {
+                        "nmap.profile"
+                    } else {
+                        "tcp.connect"
+                    }
+                    .into(),
+                    kind: if service { "service" } else { "port" }.into(),
+                    asset_kind: "ip".into(),
+                    asset: ip.into(),
+                    canonical: ip.into(),
+                    data,
+                    scope_status: "allowed".into(),
+                    observed_at: format!("2026-12-01T00:00:{time}Z"),
+                },
+            )
+            .unwrap();
+    };
+    let cookie = env.login_web().await;
+    let headers = cookie_headers(&cookie);
+    let base = format!("/api/projects/{}", project.id);
+    let get =
+        async |path: String| call(&env.app, Method::GET, &path, None, &as_pairs(&headers)).await;
+    let ports = format!("{base}/assets/ports");
+    let history = format!("{ports}/history?ip=2001%3Adb8%3A%3A1&port=443");
+    record(&other.id, "05", json!({"port":443,"state":"open"}));
+    assert_eq!(get(ports.clone()).await.body["total"], 0);
+    assert_eq!(get(history.clone()).await.status, StatusCode::NOT_FOUND);
+    for time in ["01", "02"] {
+        record(
+            &project.id,
+            time,
+            json!({"port":443,"state":"open","duration_ms":0}),
+        );
+    }
+    record(
+        &project.id,
+        "02",
+        json!({"port":443,"state":"closed","closed_basis":"refused"}),
+    );
+    record(&project.id, "01", json!({"port":80,"state":"open"}));
+    record(
+        &project.id,
+        "03",
+        json!({"port":80,"state":"candidate","open_votes":1,"attempts":[{"stage":1,"outcome":"open"}]}),
+    );
+    record(&project.id, "04", json!({"port":81,"state":"timeout"}));
+    record(&project.id, "04", json!({"port":82,"state":"error"}));
+    record(
+        &project.id,
+        "04",
+        json!({"port":83,"state":"open","service":"http","protocol":"tcp"}),
+    );
+    record(
+        &project.id,
+        "05",
+        json!({"port":83,"state":"closed","service":"other","protocol":"udp"}),
+    );
+    for _ in 0..12 {
+        record(&project.id, "04", json!({"port":84,"state":"open"}));
+    }
+    let all = get(ports.clone()).await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.text);
+    assert_eq!(all.body["total"], 6);
+    let closed = get(format!("{ports}?status=closed")).await.body;
+    assert_eq!(closed["total"], 1);
+    assert_eq!(closed["items"][0]["scans"], 3);
+    assert_eq!(closed["items"][0]["open_count"], 2);
+    let candidates = get(format!("{ports}?status=candidate")).await.body;
+    assert_eq!(candidates["total"], 3);
+    assert_eq!(candidates["items"][2]["data"]["open_votes"], 1);
+    assert_eq!(
+        get(format!("{ports}?status=unknown")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let detail = get(history).await.body;
+    assert_eq!(detail["total"], 3);
+    assert_eq!(detail["open_count"], 2);
+    assert_eq!(detail["items"][0]["data"]["closed_basis"], "refused");
+    assert_eq!(detail["items"][1]["data"]["duration_ms"], 0);
+    assert_eq!(detail["items"][2]["observed_at"], "2026-12-01T00:00:01Z");
+    let page = get(format!("{ports}/history?ip={ip}&port=84&offset=10"))
+        .await
+        .body;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["open_count"], 12);
+    for port in 100..111 {
+        record(&project.id, "06", json!({"port":port,"state":"closed"}));
+    }
+    let page = get(format!("{ports}?status=closed&offset=10")).await.body;
+    assert_eq!(page["total"], 12);
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    let open = get(format!("{ports}?status=open")).await.body;
+    let dashboard = get(format!("{base}/dashboard")).await.body;
+    assert_eq!(dashboard["metrics"]["open_ports"], 2);
+    assert_eq!(dashboard["recent_ports"], open["items"]);
+    assert_eq!(dashboard["recent_ports"][0]["data"]["port"], 83);
+    assert_eq!(dashboard["recent_ports"][1]["data"]["port"], 84);
+}
