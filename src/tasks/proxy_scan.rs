@@ -98,7 +98,22 @@ impl ProxyPool {
     /// A random, duplicate-free selection for one target. SOCKS4 proxies are
     /// omitted for IPv6 destinations because the protocol cannot address them.
     pub(crate) fn for_target(&self, target: IpAddr, attempts: u8) -> Vec<ProxyEndpoint> {
-        let limit = usize::from(attempts.max(1)) + PROXY_RETRIES;
+        self.sample(target, usize::from(attempts.max(1)) + PROXY_RETRIES)
+    }
+
+    /// Enough distinct proxies for the first pass and, when enabled, a second
+    /// confirmation pass that must not reuse the first pass proxies.
+    pub(crate) fn for_port(
+        &self,
+        target: IpAddr,
+        attempts: u8,
+        second_pass: bool,
+    ) -> Vec<ProxyEndpoint> {
+        let per_pass = usize::from(attempts.max(1)) + PROXY_RETRIES;
+        self.sample(target, per_pass * if second_pass { 2 } else { 1 })
+    }
+
+    fn sample(&self, target: IpAddr, limit: usize) -> Vec<ProxyEndpoint> {
         if target.is_ipv4() {
             return self
                 .endpoints

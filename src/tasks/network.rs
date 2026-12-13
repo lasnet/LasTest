@@ -16,6 +16,10 @@ use tokio::task::JoinSet;
 /// Bounded parallel port probes for the combined SOCKS path.
 const PROXY_SCAN_CONCURRENCY: usize = 32;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TcpParams {
@@ -31,6 +35,8 @@ struct TcpParams {
     proxy_attempts: Option<u8>,
     #[serde(default)]
     proxy_confirmations: Option<u8>,
+    #[serde(default = "default_true")]
+    second_pass: bool,
 }
 
 pub async fn run_tcp(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
@@ -64,7 +70,16 @@ pub async fn run_tcp(job: &Job, ctx: &TaskContext) -> Result<TaskOutcome> {
         anyhow::bail!("TCP probe budget exceeds configured target limit");
     }
     if let Some(source) = source {
-        return run_combined_proxy(ctx, ips, ports, source, attempts, confirmations).await;
+        return run_combined_proxy(
+            ctx,
+            ips,
+            ports,
+            source,
+            attempts,
+            confirmations,
+            params.second_pass,
+        )
+        .await;
     }
     let profile = match &params.proxy_profile {
         Some(name) => Some(
@@ -198,7 +213,18 @@ struct PortReport {
     closed_votes: usize,
     proxy_failures: usize,
     proxies: Vec<String>,
-    errors: Vec<String>,
+    attempts: Vec<Value>,
+    verification: Option<Value>,
+    closed_basis: Option<&'static str>,
+    reason: Option<&'static str>,
+}
+
+#[derive(Debug)]
+struct RoundResult {
+    open: usize,
+    closed: usize,
+    failures: usize,
+    proxies: Vec<String>,
     attempts: Vec<Value>,
 }
 
@@ -209,6 +235,7 @@ async fn run_combined_proxy(
     source: ProxySource,
     attempts: u8,
     confirmations: u8,
+    second_pass: bool,
 ) -> Result<TaskOutcome> {
     let pool = proxy_scan::load_pool(ctx, &source).await?;
     let mut outcome = TaskOutcome::new();
@@ -238,7 +265,7 @@ async fn run_combined_proxy(
         for port in &ports {
             ctx.ensure_active()?;
             ctx.authorize_ip(ip)?;
-            let proxies = pool.for_target(ip, attempts);
+            let proxies = pool.for_port(ip, attempts, second_pass);
             if proxies.is_empty() {
                 outcome.error(format!(
                     "{ip}:{port}: no SOCKS proxy from the selected source supports this target address"
@@ -251,7 +278,16 @@ async fn run_combined_proxy(
             let port = *port;
             pending.spawn(async move {
                 let _permit = permit.acquire_owned().await.expect("semaphore closed");
-                probe_port_via_pool(&task_ctx, ip, port, proxies, attempts, confirmations).await
+                probe_port_via_pool(
+                    &task_ctx,
+                    ip,
+                    port,
+                    proxies,
+                    attempts,
+                    confirmations,
+                    second_pass,
+                )
+                .await
             });
         }
     }
@@ -273,6 +309,9 @@ async fn run_combined_proxy(
             "proxy_failures": report.proxy_failures,
             "proxies": report.proxies,
             "attempts": report.attempts,
+            "verification": report.verification,
+            "closed_basis": report.closed_basis,
+            "reason": report.reason,
         });
         outcome.observe(
             "tcp.connect",
@@ -290,37 +329,25 @@ async fn run_combined_proxy(
                 "attempts": report.attempts.len(),
                 "proxies": report.proxies,
                 "attempt_details": report.attempts,
+                "verification": report.verification,
             })),
             "closed" => closed.push(json!({
                 "ip": report.ip.to_string(),
                 "port": report.port,
-                "refusals": report.closed_votes,
+                "basis": report.closed_basis,
+                "proxy_failures": report.proxy_failures,
+                "attempts": report.attempts.len(),
             })),
-            "error" => {
-                let reason = report.errors.first().cloned().unwrap_or_else(|| {
-                    "no definitive response through the combined SOCKS proxies".to_string()
-                });
-                candidates.push(json!({
-                    "ip": report.ip.to_string(),
-                    "port": report.port,
-                    "state": "error",
-                    "reason": reason,
-                    "attempts": report.attempts.len(),
-                    "attempt_details": report.attempts,
-                }));
-                outcome.error(format!(
-                    "{}:{} could not be confirmed through SOCKS: {} proxy failure(s): {}",
-                    report.ip, report.port, report.proxy_failures, reason
-                ));
-            }
             _ => candidates.push(json!({
                 "ip": report.ip.to_string(),
                 "port": report.port,
                 "state": "candidate",
+                "reason": report.reason,
                 "votes": report.open_votes,
                 "attempts": report.attempts.len(),
                 "proxies": report.proxies,
                 "attempt_details": report.attempts,
+                "verification": report.verification,
             })),
         }
         outcome.processed();
@@ -337,12 +364,13 @@ async fn run_combined_proxy(
         "proxy_unverified_skipped": pool.unverified_skipped,
         "proxy_attempts": attempts,
         "proxy_confirmations": confirmations,
+        "second_pass": second_pass,
         "proxy_failures": proxy_failure_count,
         "confirmed_ports": confirmed,
         "candidate_ports": candidates,
         "closed_ports": closed,
         "proxy_profile": null,
-        "proxy_confirmation": format!("A port is open only when at least {confirmations} of {attempts} distinct SOCKS proxies report a successful CONNECT. One success is a candidate; proxy failures are never treated as a closed port."),
+        "proxy_confirmation": format!("A port is open only when at least {confirmations} of {attempts} distinct SOCKS proxies report a successful CONNECT. Ports that pass are checked again with fresh proxies when the second pass is enabled. Ports with no successful CONNECT are closed; proxy failures are counted separately."),
     });
     let result = outcome.result.clone();
     outcome.add_artifact("tcp", &format!("{}-tcp.json", ctx.job_id), &result)?;
@@ -356,54 +384,78 @@ async fn probe_port_via_pool(
     proxies: Vec<ProxyEndpoint>,
     attempts: u8,
     confirmations: u8,
+    second_pass: bool,
 ) -> Result<PortReport> {
     let timeout = Duration::from_secs(ctx.config.http_timeout_seconds);
     let attempts = usize::from(attempts.max(1));
     let confirmations = usize::from(confirmations.max(1)).min(attempts);
-    let mut open_votes = 0usize;
-    let mut closed_votes = 0usize;
-    let mut proxy_failures = 0usize;
-    let mut proxies_used = Vec::new();
-    let mut errors = Vec::new();
-    let mut attempts_log = Vec::new();
+    let mut cursor = 0usize;
+    let first = run_proxy_round(
+        ctx,
+        ip,
+        port,
+        &proxies,
+        &mut cursor,
+        attempts,
+        confirmations,
+        1,
+        timeout,
+    )
+    .await?;
 
-    for proxy in proxies {
-        ctx.ensure_active()?;
-        ctx.authorize_ip(ip)?;
-        if open_votes >= confirmations || open_votes + closed_votes >= attempts {
-            break;
-        }
-        let label = proxy.label();
-        let outcome = probe_via_proxy(proxy.protocol, proxy.addr, ip, port, timeout).await;
-        match outcome {
-            ProxyConnectOutcome::Open => {
-                open_votes += 1;
-                proxies_used.push(label.clone());
-                attempts_log.push(json!({"proxy": label, "outcome": "open"}));
-            }
-            ProxyConnectOutcome::Refused => {
-                closed_votes += 1;
-                attempts_log.push(json!({"proxy": label, "outcome": "refused"}));
-            }
-            ProxyConnectOutcome::Failed(error) => {
-                proxy_failures += 1;
-                errors.push(format!("{label}: {error}"));
-                attempts_log
-                    .push(json!({"proxy": label, "outcome": "proxy_error", "error": error}));
-            }
-        }
-    }
-
-    let state = if open_votes >= confirmations {
+    let mut open_votes = first.open;
+    let mut closed_votes = first.closed;
+    let mut proxy_failures = first.failures;
+    let mut proxies_used = first.proxies;
+    let mut attempts_log = first.attempts;
+    let mut state = if open_votes >= confirmations {
         "open"
     } else if open_votes >= 1 {
         "candidate"
-    } else if closed_votes >= confirmations {
-        "closed"
-    } else if proxy_failures > 0 {
-        "error"
     } else {
-        "candidate"
+        "closed"
+    };
+    let mut verification = None;
+    let mut reason = None;
+
+    if state == "open" && second_pass {
+        let second = run_proxy_round(
+            ctx,
+            ip,
+            port,
+            &proxies,
+            &mut cursor,
+            attempts,
+            confirmations,
+            2,
+            timeout,
+        )
+        .await?;
+        open_votes += second.open;
+        closed_votes += second.closed;
+        proxy_failures += second.failures;
+        proxies_used.extend(second.proxies);
+        verification = Some(json!({
+            "attempts": attempts,
+            "confirmations": confirmations,
+            "open_votes": second.open,
+            "attempt_details": second.attempts,
+        }));
+        attempts_log.extend(second.attempts);
+        if second.open < confirmations {
+            state = "candidate";
+            reason = Some("second confirmation pass failed");
+        }
+    }
+
+    let closed_basis = if state == "closed" {
+        Some(if closed_votes >= confirmations {
+            "refused"
+        } else {
+            "no_successful_connect"
+        })
+    } else {
+        None
     };
 
     Ok(PortReport {
@@ -414,9 +466,71 @@ async fn probe_port_via_pool(
         closed_votes,
         proxy_failures,
         proxies: proxies_used,
-        errors,
         attempts: attempts_log,
+        verification,
+        closed_basis,
+        reason,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_proxy_round(
+    ctx: &TaskContext,
+    ip: IpAddr,
+    port: u16,
+    proxies: &[ProxyEndpoint],
+    cursor: &mut usize,
+    attempts: usize,
+    confirmations: usize,
+    stage: u8,
+    timeout: Duration,
+) -> Result<RoundResult> {
+    let mut result = RoundResult {
+        open: 0,
+        closed: 0,
+        failures: 0,
+        proxies: Vec::new(),
+        attempts: Vec::new(),
+    };
+    while *cursor < proxies.len()
+        && result.open < confirmations
+        && result.open + result.closed < attempts
+    {
+        ctx.ensure_active()?;
+        ctx.authorize_ip(ip)?;
+        let proxy = &proxies[*cursor];
+        *cursor += 1;
+        let label = proxy.label();
+        match probe_via_proxy(proxy.protocol, proxy.addr, ip, port, timeout).await {
+            ProxyConnectOutcome::Open => {
+                result.open += 1;
+                result.proxies.push(label.clone());
+                result.attempts.push(json!({
+                    "stage": stage,
+                    "proxy": label,
+                    "outcome": "open",
+                }));
+            }
+            ProxyConnectOutcome::Refused => {
+                result.closed += 1;
+                result.attempts.push(json!({
+                    "stage": stage,
+                    "proxy": label,
+                    "outcome": "refused",
+                }));
+            }
+            ProxyConnectOutcome::Failed(error) => {
+                result.failures += 1;
+                result.attempts.push(json!({
+                    "stage": stage,
+                    "proxy": label,
+                    "outcome": "proxy_error",
+                    "error": error,
+                }));
+            }
+        }
+    }
+    Ok(result)
 }
 
 async fn run_proxy_probe(

@@ -349,7 +349,7 @@ async fn combined_socks_proxies_confirm_ports_and_keep_candidates_separate() {
     let ctx = task_context(&env, scope, "combined-open");
     let job = make_job(
         "tcp.connect",
-        json!({"ips": ["203.0.113.10"], "ports": [8443], "use_combined_proxies": true}),
+        json!({"ips": ["203.0.113.10"], "ports": [8443], "use_combined_proxies": true, "second_pass": false}),
     );
     let outcome = network::run_tcp(&job, &ctx).await.unwrap();
     assert_eq!(outcome.result["connection"], "socks");
@@ -428,7 +428,7 @@ async fn selected_saved_socks_list_is_used_instead_of_combined_results() {
 
     let job_a = make_job(
         "tcp.connect",
-        json!({"ips": ["203.0.113.10"], "ports": [8443], "proxy_list_id": list_a, "proxy_attempts": 3, "proxy_confirmations": 2}),
+        json!({"ips": ["203.0.113.10"], "ports": [8443], "proxy_list_id": list_a, "proxy_attempts": 3, "proxy_confirmations": 2, "second_pass": false}),
     );
     let outcome_a = network::run_tcp(&job_a, &ctx).await.unwrap();
     assert_eq!(outcome_a.result["proxy_source"], "list");
@@ -441,7 +441,7 @@ async fn selected_saved_socks_list_is_used_instead_of_combined_results() {
 
     let job_b = make_job(
         "tcp.connect",
-        json!({"ips": ["203.0.113.10"], "ports": [8443], "proxy_list_id": list_b, "proxy_attempts": 3, "proxy_confirmations": 2}),
+        json!({"ips": ["203.0.113.10"], "ports": [8443], "proxy_list_id": list_b, "proxy_attempts": 3, "proxy_confirmations": 2, "second_pass": false}),
     );
     let outcome_b = network::run_tcp(&job_b, &ctx).await.unwrap();
     assert_eq!(outcome_b.result["proxy_source"], "list");
@@ -456,7 +456,7 @@ async fn selected_saved_socks_list_is_used_instead_of_combined_results() {
 }
 
 #[tokio::test]
-async fn dead_combined_proxies_never_become_closed_ports() {
+async fn dead_combined_proxies_are_closed_without_success() {
     let env = TestEnv::new();
     let dead_a = spawn_socks5_proxy(SocksBehavior::Close).await;
     let dead_b = spawn_socks5_proxy(SocksBehavior::Close).await;
@@ -476,12 +476,16 @@ async fn dead_combined_proxies_never_become_closed_ports() {
         json!({"ips": ["203.0.113.10"], "ports": [8443], "use_combined_proxies": true}),
     );
     let outcome = network::run_tcp(&job, &ctx).await.unwrap();
-    assert!(outcome.result["closed_ports"]
+    assert_eq!(outcome.result["closed_ports"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        outcome.result["closed_ports"][0]["basis"],
+        "no_successful_connect"
+    );
+    assert!(outcome.result["candidate_ports"]
         .as_array()
         .unwrap()
         .is_empty());
-    assert_eq!(outcome.result["candidate_ports"][0]["state"], "error");
-    assert_eq!(outcome.counters.errors, 1);
+    assert_eq!(outcome.counters.errors, 0);
 }
 
 #[tokio::test]
@@ -507,7 +511,8 @@ async fn configurable_proxy_attempts_and_confirmations_are_used() {
             "ports": [8443],
             "use_combined_proxies": true,
             "proxy_attempts": 1,
-            "proxy_confirmations": 1
+            "proxy_confirmations": 1,
+            "second_pass": false
         }),
     );
     let outcome = network::run_tcp(&job, &ctx).await.unwrap();
@@ -542,7 +547,8 @@ async fn socks4_combined_proxies_use_the_validated_ip_and_respect_closed_ports()
             "ports": [8443],
             "use_combined_proxies": true,
             "proxy_attempts": 2,
-            "proxy_confirmations": 1
+            "proxy_confirmations": 1,
+            "second_pass": false
         }),
     );
     let outcome = network::run_tcp(&job, &ctx).await.unwrap();
@@ -552,6 +558,90 @@ async fn socks4_combined_proxies_use_the_validated_ip_and_respect_closed_ports()
     );
     let targets = open.targets.lock().unwrap();
     assert_eq!(targets.as_slice(), &[("203.0.113.10".to_string(), 8443)]);
+}
+
+#[tokio::test]
+async fn second_pass_confirms_only_with_fresh_proxies() {
+    let env = TestEnv::new();
+    let proxies: Vec<_> = {
+        let mut items = Vec::new();
+        for _ in 0..4 {
+            items.push(spawn_socks5_proxy(SocksBehavior::Open).await);
+        }
+        items
+    };
+    let entries: Vec<_> = proxies
+        .iter()
+        .map(|proxy| (SocksProtocol::Socks5, proxy.addr.port()))
+        .collect();
+    save_combined_proxies(&env, &entries);
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let ctx = task_context(&env, scope, "second-pass-ok");
+    let job = make_job(
+        "tcp.connect",
+        json!({
+            "ips": ["203.0.113.10"],
+            "ports": [8443],
+            "use_combined_proxies": true,
+            "proxy_attempts": 2,
+            "proxy_confirmations": 2,
+            "second_pass": true
+        }),
+    );
+    let outcome = network::run_tcp(&job, &ctx).await.unwrap();
+    assert_eq!(
+        outcome.result["confirmed_ports"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(outcome.result["second_pass"], true);
+    assert_eq!(
+        outcome.result["confirmed_ports"][0]["verification"]["open_votes"],
+        2
+    );
+}
+
+#[tokio::test]
+async fn second_pass_failure_keeps_port_as_candidate() {
+    let env = TestEnv::new();
+    let proxies: Vec<_> = {
+        let mut items = Vec::new();
+        for _ in 0..3 {
+            items.push(spawn_socks5_proxy(SocksBehavior::Open).await);
+        }
+        items
+    };
+    let entries: Vec<_> = proxies
+        .iter()
+        .map(|proxy| (SocksProtocol::Socks5, proxy.addr.port()))
+        .collect();
+    save_combined_proxies(&env, &entries);
+    let scope = Scope::new(scope_rules(&[("ip", "203.0.113.10")])).unwrap();
+    let ctx = task_context(&env, scope, "second-pass-fail");
+    let job = make_job(
+        "tcp.connect",
+        json!({
+            "ips": ["203.0.113.10"],
+            "ports": [8443],
+            "use_combined_proxies": true,
+            "proxy_attempts": 2,
+            "proxy_confirmations": 2,
+            "second_pass": true
+        }),
+    );
+    let outcome = network::run_tcp(&job, &ctx).await.unwrap();
+    assert!(outcome.result["confirmed_ports"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(outcome.result["candidate_ports"][0]["state"], "candidate");
+    assert_eq!(
+        outcome.result["candidate_ports"][0]["reason"],
+        "second confirmation pass failed"
+    );
+    assert_eq!(
+        outcome.result["candidate_ports"][0]["verification"]["open_votes"],
+        1
+    );
 }
 
 #[tokio::test]

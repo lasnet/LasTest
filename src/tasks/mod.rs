@@ -665,6 +665,7 @@ pub fn validate_submission(
                     "proxy_list_id",
                     "proxy_attempts",
                     "proxy_confirmations",
+                    "second_pass",
                 ],
             )?;
             let ips = string_list(params, "ips")?;
@@ -686,6 +687,9 @@ pub fn validate_submission(
                 }
             }
             validate_proxy_source(params, db)?;
+            if let Some(value) = params.get("second_pass") {
+                anyhow::ensure!(value.is_boolean(), "second_pass must be a boolean");
+            }
         }
         "nmap.profile" => {
             ensure_keys(

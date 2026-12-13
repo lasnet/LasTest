@@ -329,7 +329,8 @@ pub fn task_types(config: &Config) -> Vec<TaskTypeInfo> {
                     "use_combined_proxies": {"type": "boolean", "default": false, "description": "Use the combined SOCKS result from Administration → SOCKS"},
                     "proxy_list_id": {"type": "string", "description": "Use one saved SOCKS list instead of the combined result"},
                     "proxy_attempts": {"type": "integer", "minimum": 1, "maximum": crate::tasks::proxy_scan::MAX_ATTEMPTS, "default": crate::tasks::proxy_scan::DEFAULT_ATTEMPTS, "description": "Distinct SOCKS proxies tried per port"},
-                    "proxy_confirmations": {"type": "integer", "minimum": 1, "maximum": crate::tasks::proxy_scan::MAX_ATTEMPTS, "default": crate::tasks::proxy_scan::DEFAULT_CONFIRMATIONS, "description": "Successful proxies required before a port is open"}
+                    "proxy_confirmations": {"type": "integer", "minimum": 1, "maximum": crate::tasks::proxy_scan::MAX_ATTEMPTS, "default": crate::tasks::proxy_scan::DEFAULT_CONFIRMATIONS, "description": "Successful proxies required before a port is open"},
+                    "second_pass": {"type": "boolean", "default": true, "description": "Re-check ports that reach the confirmation threshold using fresh SOCKS proxies"}
                 },
                 "required": ["ips"],
                 "additionalProperties": false

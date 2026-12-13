@@ -2337,6 +2337,7 @@
   let settingsModule = null;
   let settingsUseProxies = false;
   let settingsProxySource = "combined";
+  let settingsSecondPass = true;
 
   function moduleTasks(module) {
     return module.tasks.map((name) => state.taskTypes.find((task) => task.name === name)).filter(Boolean);
@@ -2502,7 +2503,7 @@
       || (task.name === "reverse.ip" && ["providers", "use_configured_censys"].includes(key))
       || (task.name === "dns.wordlist" && key === "words")
       || ((task.name === "tcp.connect" || task.name === "nmap.profile") && ["use_combined_proxies", "proxy_list_id"].includes(key))
-      || (task.name === "tcp.connect" && key === "proxy_profile");
+      || (task.name === "tcp.connect" && ["proxy_profile", "second_pass"].includes(key));
   }
 
   function defaultScanParams(task) {
@@ -2540,6 +2541,10 @@
     return `lastest.proxies.source.${state.projectId}.${module.id}`;
   }
 
+  function proxySecondPassKey(module) {
+    return `lastest.proxies.second-pass.${state.projectId}.${module.id}`;
+  }
+
   function savedProxyScan(module) {
     try { return localStorage.getItem(proxyScanKey(module)) === "1"; } catch (_) { return false; }
   }
@@ -2559,6 +2564,17 @@
 
   function rememberProxySource(module, source) {
     try { localStorage.setItem(proxySourceKey(module), source || "combined"); } catch (_) {}
+  }
+
+  function savedSecondPass(module) {
+    try {
+      const value = localStorage.getItem(proxySecondPassKey(module));
+      return value === null ? true : value === "1";
+    } catch (_) { return true; }
+  }
+
+  function rememberSecondPass(module, enabled) {
+    try { localStorage.setItem(proxySecondPassKey(module), enabled ? "1" : "0"); } catch (_) {}
   }
 
   function loadProxyAvailability(force = false) {
@@ -2805,6 +2821,12 @@
       select.hidden = !settingsUseProxies;
       select.disabled = scanning || state.me?.role === "viewer" || !settingsUseProxies;
     }
+    const secondWrap = $("#scan-second-pass-wrap");
+    if (secondWrap) {
+      secondWrap.hidden = !settingsUseProxies;
+      const second = secondWrap.querySelector("input");
+      if (second) second.disabled = scanning || state.me?.role === "viewer" || !settingsUseProxies;
+    }
     if (hint) hint.textContent = proxyScanHintText(module, toggle.checked);
     updateProxyParamFields();
   }
@@ -2831,9 +2853,20 @@
       refreshProxyScanControl(module);
     });
     append(sourceField, sourceLabel, select);
+    const secondWrap = el("div", null, "scan-second-pass");
+    secondWrap.id = "scan-second-pass-wrap";
+    const secondLabel = el("label", null, "checkbox");
+    const second = el("input");
+    second.type = "checkbox";
+    second.id = "scan-second-pass";
+    second.checked = settingsSecondPass;
+    second.addEventListener("change", () => { settingsSecondPass = second.checked; });
+    append(secondLabel, second, el("span", "Second proxy confirmation pass"));
+    secondWrap.appendChild(secondLabel);
+    secondWrap.appendChild(el("p", "Ports that reach the confirmation threshold are checked again with fresh proxies using the same Proxy attempts and Confirmations required. Applies to tcp.connect.", "muted field-hint"));
     const hint = el("p", null, "muted field-hint");
     hint.id = "scan-use-proxies-hint";
-    append(wrap, label, sourceField, hint);
+    append(wrap, label, sourceField, secondWrap, hint);
     fillProxySourceOptions(select);
     return wrap;
   }
@@ -2845,6 +2878,7 @@
     settingsTargetIds = new Set(savedTargetIds(module));
     settingsUseProxies = module.id === "ports" && action === "settings" ? savedProxyScan(module) : false;
     settingsProxySource = module.id === "ports" && action === "settings" ? savedProxySource(module) : "combined";
+    settingsSecondPass = module.id === "ports" && action === "settings" ? savedSecondPass(module) : true;
     $("#scan-dialog-title").textContent = `${module.title} · ${action === "settings" ? "Settings" : "Information"}`;
     $("#scan-settings-error").textContent = "";
     const content = $("#scan-dialog-content");
@@ -3114,6 +3148,7 @@
       if (settingsModule.id === "ports") {
         rememberProxyScan(settingsModule, settingsUseProxies);
         rememberProxySource(settingsModule, settingsProxySource);
+        rememberSecondPass(settingsModule, settingsSecondPass);
       }
       if (!["subdomains", "assets"].includes(settingsModule.id)) {
         targetSelections.set(settingsModule.id, new Set(settingsTargetIds));
@@ -3143,6 +3178,7 @@
       const portsModule = scanModules.find((module) => module.id === "ports");
       const useProxies = selectedModules.has("ports") && savedProxyScan(portsModule);
       const proxySource = useProxies ? savedProxySource(portsModule) : "combined";
+      const secondPass = useProxies && savedSecondPass(portsModule);
       if (useProxies) {
         await loadProxyAvailability(true);
         const count = selectedProxyWorkingCount(state.proxyAvailability, proxySource);
@@ -3187,9 +3223,12 @@
               }
               if (proxySource === "combined") params.use_combined_proxies = true;
               else params.proxy_list_id = proxySource;
+              if (task.name === "tcp.connect") params.second_pass = secondPass;
+              else delete params.second_pass;
             } else {
               delete params.proxy_attempts;
               delete params.proxy_confirmations;
+              delete params.second_pass;
             }
           }
           const runs = task.name === "dns.wordlist" ? scopeScanDomains().map((domain) => ({ ...params, domain })) : [params];
